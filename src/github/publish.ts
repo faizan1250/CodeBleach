@@ -303,8 +303,6 @@ async function publishAccepted(
           : `stale comment reconciliation incomplete; some owned comments remain (cleanup stopped: ${cause.code})`,
     });
   };
-  // Snapshot valid for the next DELETE; a completed write invalidates it.
-  let inventoryForDelete: ReviewCommentRecord[] | undefined;
   for (const root of planned) {
     if (deletes >= MAX_DELETE_PER_RUN) {
       recordIncomplete();
@@ -319,15 +317,16 @@ async function publishAccepted(
       runFailures.push(drift);
       return { published, skipped, failures, runFailures };
     }
-    let current = inventoryForDelete;
-    if (current === undefined) {
-      try {
-        current = await refreshInventory(api, meta);
-      } catch (error) {
-        recordIncomplete(toRunFailure(error));
-        break;
-      }
-      inventoryForDelete = current;
+    // A skipped root (vanished, re-authored, re-marked, vetoed) never carries
+    // its snapshot into the next iteration: each DELETE revalidates against
+    // its own complete fetch, so the staleness window stays one round-trip no
+    // matter how many planned roots are skipped.
+    let current: ReviewCommentRecord[];
+    try {
+      current = await refreshInventory(api, meta);
+    } catch (error) {
+      recordIncomplete(toRunFailure(error));
+      break;
     }
     const live = findLiveRoot(current, root, policy);
     // The target is no longer the stale comment this plan described (already
@@ -345,7 +344,6 @@ async function publishAccepted(
       await api.deleteReviewComment({ owner: meta.owner, repo: meta.repo, commentId: root.id });
       writesSoFar += 1;
       deletes += 1;
-      inventoryForDelete = undefined;
     } catch (error) {
       writesSoFar += 1;
       if (error instanceof AmbiguousGitHubWriteError) {
@@ -355,7 +353,6 @@ async function publishAccepted(
         let refreshFailure: PublishRunFailure | undefined;
         try {
           const refresh = await refreshInventory(api, meta);
-          inventoryForDelete = refresh;
           stillThere = refresh.some((record) => record.id === root.id);
         } catch (refreshError) {
           if (refreshError instanceof GitHubApiError) refreshFailure = refreshError.runFailure;

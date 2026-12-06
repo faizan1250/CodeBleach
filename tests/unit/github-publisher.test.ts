@@ -551,6 +551,9 @@ describe("github publisher reconciliation", () => {
     expect(kinds(calls)).not.toContain("delete");
   });
 
+  // Pinned coverage, not a P0-A regression: this finding already claimed its key
+  // pre-fix. The regressions are the collision, target-gate, and obsolete-cleanup
+  // cases, which do fail on pre-fix code.
   test("failed create preserves the finding's existing owned comment", async () => {
     const existing = ownedRecord(11, "fp-1", { commitId: OLD });
     const rejected = new RejectedGitHubWriteError({ operation: "create review comment", status: 422 });
@@ -724,6 +727,26 @@ describe("github publisher cleanup revalidation", () => {
       { context: { reconcileStale: true } },
     );
     expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 1 } }]);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("reply arriving after a vetoed root vetoes the next delete", async () => {
+    const answered = ownedRecord(1, "old-a", { commitId: OLD });
+    const target = ownedRecord(2, "old-b", { commitId: OLD });
+    const earlyReply = record(3, { authorLogin: "human", inReplyToId: 1 });
+    const lateReply = record(4, { authorLogin: "human", inReplyToId: 2 });
+    const { result, calls } = await runPublish(
+      {
+        listResults: [
+          [answered, target, earlyReply],
+          [answered, target, earlyReply],
+          [answered, target, earlyReply, lateReply],
+        ],
+      },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(kinds(calls)).not.toContain("delete");
     expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
   });
 
