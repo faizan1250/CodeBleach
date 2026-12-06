@@ -287,8 +287,9 @@ Deletion ladder, per planned root:
 
 1. Budget check (`< 10` DELETEs).
 2. Pacing, then PR freshness recheck (state, identity, SHAs).
-3. Fresh complete inventory fetch (reused only while no write intervened; an
-   ambiguous delete reuses its refresh as the next snapshot).
+3. Fresh complete inventory fetch, one per planned root: a skipped root
+   (vanished, re-authored, re-marked, or vetoed) never carries its snapshot
+   into the next iteration.
 4. Revalidate the live root: still present, still a root
    (`in_reply_to_id === null`), still authored by the authenticated publisher,
    still satisfying the three-state deletability policy, still carrying every
@@ -426,8 +427,9 @@ is therefore bounded even against a slow or flaky API.
 - `.reviewer-out/` uploads as `codebleach-run-<number>` with 7-day retention,
   `if-no-files-found: warn`. The artifact is diagnostic data, never an
   executable input.
-- Fork and Dependabot PRs produce a skipped job, not a failed one; on skip the
-  summary states why and no artifact is produced.
+- Fork and Dependabot PRs are skipped at the job-level `if`, so no step runs and
+  no summary or artifact is produced. Only the consent skip is skipped inside
+  the job, where the summary states why and no artifact is produced.
 
 ## 8. Testing
 
@@ -438,7 +440,7 @@ gate on their own.
 |---|---|---|
 | Transport, retry, ambiguity, parsing, inventory cap | `tests/unit/github-client.test.ts` | 32 |
 | Renderer, sanitization, marker, target gate, collisions | `tests/unit/github-comments.test.ts` | 27 |
-| Publisher policy, freshness, dedupe, budgets, reconciliation, hardening | `tests/unit/github-publisher.test.ts` | 56 |
+| Publisher policy, freshness, dedupe, budgets, reconciliation, hardening | `tests/unit/github-publisher.test.ts` | 57 |
 | Env metadata parsing | `tests/unit/pr-meta.test.ts` | 5 |
 | `PublishResult` contract / legacy normalization | `tests/unit/publish-contract.test.ts` | 5 |
 | CLI publisher wiring and preflight | `tests/unit/cli-publish-wiring.test.ts` | 6 |

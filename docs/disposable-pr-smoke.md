@@ -170,15 +170,17 @@ Goal: a finding that cannot be posted must not have its prior comment deleted.
 
 1. Establish a CodeBleach comment for the seeded finding (S1).
 2. Push a commit that withholds the finding from the target gate while keeping
-   the same accepted finding, for example make the file non-commentable
-   (rename it to a lockfile/binary extension, or move the defective line into
-   an unchanged hunk so it is not in `commentableLines`).
+   the same accepted finding, for example move the defective line into an
+   unchanged hunk so it is not in `commentableLines`.
 3. Run the workflow with a complete, zero-inconclusive review.
 4. Confirm the prior owned comment is preserved (no DELETE), the run reports a
    target-gate reason or `marker_key_collision` for that finding, and any
    unrelated proven-obsolete bot comment is still cleaned.
-5. CI coverage: `github-publisher.test.ts` target-ineligible, collision,
-   failed-create, and ambiguous-create preservation cases.
+5. Changing file path, symbol, category, or the anchor quote mints a new marker
+   key, so the old comment is then proven-obsolete and deleted by design - that
+   is S4, not H1. Only fingerprint-stable withholding demonstrates preservation.
+6. CI coverage: `github-publisher.test.ts` target-ineligible and collision
+   preservation cases (a failed or ambiguous create also deletes nothing).
 
 ### H2 - Human reply during cleanup
 
@@ -204,8 +206,8 @@ Goal: a finding that cannot be posted must not have its prior comment deleted.
 3. Confirm the step summary lists each reason and states that repository
    consent is not the workspace training-data toggle.
 4. Restore the variable/key, push again, and confirm the next run proceeds.
-5. CI coverage: the workflow static tests and the seven-case gate script
-   check.
+5. CI coverage: the workflow static tests only. The seven-case gate check was
+   an ad-hoc local run and is not committed, so it cannot be cited as CI.
 
 ### H4 - Incomplete inventory / ambiguous write
 
@@ -259,7 +261,7 @@ the pipeline gate tests if not observed.
 | Reply veto, per-DELETE revalidation, TOCTOU bounds | unit | S6/H2 |
 | Withheld-finding preservation, collision, ownership ambiguity | unit | H1/H6 |
 | Budgets, inventory cap, ambiguous writes, retries | unit | H4/H5 (optional) |
-| Consent/key gate and privileged-step gating | static + script | H3 |
+| Consent/key gate and privileged-step gating | static | H3 |
 | Fork/Dependabot guard, permissions, no `pull_request_target` | static | S7 |
 | Dry-run/offline modes | unit | S8 |
 | Summary, annotation, artifact | unit | S9 |
