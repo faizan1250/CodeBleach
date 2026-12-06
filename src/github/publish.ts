@@ -6,6 +6,7 @@ import type { GitHubApi, PullRequestSnapshot, ReviewCommentRecord } from "./clie
 import {
   MAX_INLINE_COMMENTS,
   groupByMarkerKey,
+  markerKeyForFinding,
   parseMarkerKeys,
   partitionPublishable,
   renderCommentBody,
@@ -140,7 +141,11 @@ async function publishAccepted(
   const isOwned = (record: ReviewCommentRecord): boolean =>
     record.authorLogin !== null && record.authorLogin.toLowerCase() === botLower;
   const byKey = indexByMarkerKey(inventory);
-  const currentKeys = new Set(singles.map((candidate) => candidate.markerKey));
+  // Three-state marker model (ADR 0045 D4/D5 addendum): every accepted finding
+  // passed to publish() claims its key, even when its comment was withheld by
+  // the target gate, a same-run collision, or a failed/ambiguous create. A
+  // claimed key is never proof of obsolescence, so its owned comments stay.
+  const currentKeys = new Set(findings.map((finding) => markerKeyForFinding(finding, meta)));
   const confirmedKeys = new Set<string>();
   const canonicalIds = new Map<string, number>();
   const pending: PublishableCandidate[] = [];
@@ -466,10 +471,13 @@ function indexReplies(inventory: ReviewCommentRecord[]): Map<number, ReviewComme
 }
 
 /**
- * Owned roots eligible for deletion: orphans (no marker claimed by any
- * current finding) plus duplicate-legacy extras for confirmed keys, excluding
- * each key's canonical current-head comment by id. Roots only — replies are
- * never deleted independently — and deterministic id order.
+ * Owned roots eligible for deletion, in the three-state marker model:
+ * proven-obsolete (no key claimed by a current accepted finding) plus
+ * duplicate-legacy extras for current-confirmed keys, excluding each key's
+ * canonical current-head comment by id. A root touching a current-unconfirmed
+ * key (target-ineligible, same-run collision, rejected/ambiguous create) is
+ * preserved. Roots only — replies are never deleted independently — and
+ * deterministic id order.
  */
 function collectDeletableRoots(
   inventory: ReviewCommentRecord[],

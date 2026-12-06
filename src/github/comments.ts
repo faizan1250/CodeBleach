@@ -43,6 +43,17 @@ export function computeMarkerKey(identity: MarkerIdentity): string {
     .digest("hex");
 }
 
+/** Canonical marker key for one accepted finding: the fingerprint tuple only,
+ *  never the model's or the derived target's file/line. */
+export function markerKeyForFinding(finding: AcceptedValidatedFinding, meta: PrMeta): string {
+  return computeMarkerKey({
+    owner: meta.owner,
+    repo: meta.repo,
+    number: meta.number,
+    fingerprint: finding.finding.fingerprint,
+  });
+}
+
 /** Hidden trailing marker carrying the stable key on its own final line. */
 export function renderMarker(markerKey: string): string {
   return `<!-- codebleach:finding:${MARKER_VERSION}:${markerKey} -->`;
@@ -193,16 +204,7 @@ export function partitionPublishable(
       ineligible.push({ finding, reason: gate.reason });
       continue;
     }
-    eligible.push({
-      finding,
-      target: gate.target,
-      markerKey: computeMarkerKey({
-        owner: meta.owner,
-        repo: meta.repo,
-        number: meta.number,
-        fingerprint: finding.finding.fingerprint,
-      }),
-    });
+    eligible.push({ finding, target: gate.target, markerKey: markerKeyForFinding(finding, meta) });
   }
   return { eligible, ineligible };
 }

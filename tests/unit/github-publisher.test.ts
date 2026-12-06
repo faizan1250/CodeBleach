@@ -517,6 +517,60 @@ describe("github publisher reconciliation", () => {
     ]);
   });
 
+  test("same-marker collision preserves the existing owned comment", async () => {
+    const existing = ownedRecord(11, "same");
+    const { result, calls } = await runPublish(
+      { listResults: [[existing]] },
+      [finding({ fingerprint: "same" }), finding({ fingerprint: "same" })],
+      { context: { reconcileStale: true } },
+    );
+    expect(result).toMatchObject({
+      published: 0,
+      skipped: 2,
+      failures: [
+        { file: "src/a.ts", line: 10, reason: "marker_key_collision" },
+        { file: "src/a.ts", line: 10, reason: "marker_key_collision" },
+      ],
+      runFailures: [],
+    });
+    expect(kinds(calls)).not.toContain("create");
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  test("target-ineligible finding preserves the existing owned comment", async () => {
+    const existing = ownedRecord(11, "fp-1");
+    const { result, calls } = await runPublish({ listResults: [[existing]] }, [finding({ targetLine: 99 })], {
+      context: { reconcileStale: true },
+    });
+    expect(result).toMatchObject({
+      published: 0,
+      skipped: 1,
+      failures: [{ file: "src/a.ts", line: 99, reason: "target_line_not_commentable" }],
+      runFailures: [],
+    });
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  test("failed create preserves the finding's existing owned comment", async () => {
+    const existing = ownedRecord(11, "fp-1", { commitId: OLD });
+    const rejected = new RejectedGitHubWriteError({ operation: "create review comment", status: 422 });
+    const { result, calls } = await runPublish({ listResults: [[existing]], createResults: [rejected] }, [finding()], {
+      context: { reconcileStale: true },
+    });
+    expect(result.failures).toEqual([{ file: "src/a.ts", line: 10, reason: "comment_write_rejected" }]);
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  test("ineligible finding keeps its comment while an obsolete comment is cleaned", async () => {
+    const kept = ownedRecord(11, "fp-1");
+    const obsolete = ownedRecord(12, "old-fp", { commitId: OLD });
+    const { result, calls } = await runPublish({ listResults: [[kept, obsolete]] }, [finding({ targetLine: 99 })], {
+      context: { reconcileStale: true },
+    });
+    expect(result).toMatchObject({ published: 0, skipped: 1, runFailures: [] });
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 12 } }]);
+  });
+
   test("human reply vetoes root deletion only", async () => {
     const vetoed = ownedRecord(1, "old-a", { commitId: OLD });
     const reply = record(2, { authorLogin: "human", inReplyToId: 1 });

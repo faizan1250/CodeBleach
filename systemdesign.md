@@ -174,6 +174,17 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
   new marker and the older one is treated as obsolete.
 - Same-run candidates sharing one marker key are all withheld with
   `marker_key_collision`; none may suppress another.
+- Three-state marker-key model (ADR 0045 D4/D5 addendum): a key is
+  **current-confirmed** when its canonical owned comment exists on the same
+  head/path/line (or was just created), **current-unconfirmed** when an
+  accepted finding claims it but no canonical comment is confirmed
+  (target-ineligible, same-run collision, rejected/ambiguous create), and
+  **proven-obsolete** when no accepted finding claims it. The current set is
+  claimed from every accepted finding's fingerprint tuple, never from model or
+  derived coordinates. Only proven-obsolete roots and duplicate-legacy extras
+  for current-confirmed keys are deleted; any root touching a
+  current-unconfirmed key is preserved, so withholding never deletes a
+  finding's existing comment.
 - Budgets: at most 10 comment-create POST attempts (an ambiguous attempt
   consumes one; an already-present duplicate consumes none) and at most 10
   cleanup DELETEs. Excess stale comments persist with

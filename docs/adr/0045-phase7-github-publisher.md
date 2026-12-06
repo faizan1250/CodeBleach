@@ -48,11 +48,16 @@ dependency, `PublishResult` is `{ published, skipped, failures }`.
    (file, symbol, category, normalized anchor quote) is not semantic identity
    — renames, moves, category edits, or anchor-quote edits mint a new marker,
    and the older marker is treated as obsolete during successful
-   reconciliation. No fuzzy or model-based matching in Phase 7.
+   reconciliation. No fuzzy or model-based matching in Phase 7. Each run's
+   current key set is claimed from every accepted finding's fingerprint
+   tuple, independently of whether that finding's comment could be posted
+   (P0-A addendum).
 5. **Collision behavior.** Same-run candidates sharing one marker key are all
    withheld with per-finding `marker_key_collision` (new reserved reason);
-   none may suppress another. Duplicate owned markers in inventory are legacy
-   state, cleaned only after one canonical current-head comment is confirmed.
+   none may suppress another. Withholding never retires the key: it stays
+   current-unconfirmed, so pre-existing owned comments carrying it are
+   preserved. Duplicate owned markers in inventory are legacy state, cleaned
+   only after one canonical current-head comment is confirmed.
 6. **Budgets.** At most 10 comment-create POST attempts per run (a duplicate
    already present consumes no slot; an ambiguous POST consumes one) and at
    most 10 cleanup DELETEs. Overflow stays posted-nowhere with a stable
