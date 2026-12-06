@@ -38,8 +38,12 @@ bun run src/cli/index.ts review --base <sha> --head <sha> --dry-run --no-llm
 
 Muse Spark 1.3 Contributor is not zero-data-retention: prompts/completions
 may train future models. Live review requires `OPENCODE_API_KEY` plus the
-explicit `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` opt-in (and the
-workspace training-data toggle). Findings are deterministically validated
+explicit `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` opt-in. In GitHub
+Actions that opt-in is the repository Actions variable of the same name:
+only the exact string `true` enables a live run, and a missing variable or
+API key skips the job with the reason in the job summary. Repository consent
+does not replace the separate OpenCode workspace training-data toggle; the
+workspace owner must still enable that independently. Findings are deterministically validated
 (diff/path/location/evidence/provenance/policy — no model calls, see
 `docs/validation.md`): a live `--dry-run` completes with
 accepted/rejected/inconclusive counts (details in `.reviewer-out/run.json`)

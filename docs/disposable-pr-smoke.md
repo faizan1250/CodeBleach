@@ -8,9 +8,11 @@ first end-to-end test.
 
 - Repository owner has enabled branch protection/rules before any
   write-capable automation runs on real PRs.
-- Operator has a write-capable `GITHUB_TOKEN`, `OPENCODE_API_KEY`, and
-  `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` (Not-ZDR: prompts/completions
-  may train future models).
+- Operator has a write-capable `GITHUB_TOKEN` and `OPENCODE_API_KEY`; the
+  `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING` repository Actions variable is set
+  to exactly `true` (Not-ZDR: prompts/completions may train future models).
+  This repository consent does not replace the OpenCode workspace training-data toggle
+  — enable that separately or the live run still sends data under Not-ZDR terms.
 - Same repository, non-Dependabot test PR. Fork PRs are out of scope and
   must stay skipped.
 
