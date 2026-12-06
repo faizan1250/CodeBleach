@@ -108,10 +108,8 @@ manual-only, Not-ZDR) runs the same shape against the live model; see
 
 - Architecture: `systemdesign.md`
 - Phase 1 plan: `implementation.md`
-- Phase 4 plan: `implementation-phase4.md`
-- Phase 5 plan: `implementation-phase5.md`
 - Phase 6 plan + as-built record: `implementation-phase6.md`
-- Phase 7 plan: `implementation-phase7.md`
+- Phase 7 plan + as-built record: `implementation-phase7.md`
 - Validation (deterministic checks, codes, `run.json` v2): `docs/validation.md`
 - Disposable-PR live smoke procedure (manual-only): `docs/disposable-pr-smoke.md`
 - Decisions: `docs/adr/` (Phase 4 freeze: `0020-phase4-freeze.md`; Phase 5 deterministic-only: `0028-phase5-deterministic-validation.md`, `0029-phase5-result-contract.md`, `0030-phase5-cli-docs-hardening.md`; Phase 7 publisher: `0045-phase7-github-publisher.md`)
