@@ -6,6 +6,7 @@ import type { GitHubApi, PullRequestSnapshot, ReviewCommentRecord } from "./clie
 import {
   MAX_INLINE_COMMENTS,
   groupByMarkerKey,
+  markerKeyForFinding,
   parseMarkerKeys,
   partitionPublishable,
   renderCommentBody,
@@ -28,6 +29,13 @@ import type {
 
 /** Cleanup budget: at most 10 DELETE requests per run (ADR 0045 D6). */
 export const MAX_DELETE_PER_RUN = 10;
+
+/**
+ * Cleanup attempt budget: each planned root costs one freshness read plus one
+ * full inventory sweep, so vetoed or vanished roots multiply GETs without
+ * consuming the delete budget. Twice the delete budget bounds that fan-out.
+ */
+export const MAX_CLEANUP_ATTEMPTS = MAX_DELETE_PER_RUN * 2;
 
 /** Fixed pacing between consecutive mutating requests, in milliseconds. */
 export const WRITE_PACING_MS = 1000;
@@ -140,7 +148,11 @@ async function publishAccepted(
   const isOwned = (record: ReviewCommentRecord): boolean =>
     record.authorLogin !== null && record.authorLogin.toLowerCase() === botLower;
   const byKey = indexByMarkerKey(inventory);
-  const currentKeys = new Set(singles.map((candidate) => candidate.markerKey));
+  // Three-state marker model (ADR 0045 D4/D5 addendum): every accepted finding
+  // passed to publish() claims its key, even when its comment was withheld by
+  // the target gate, a same-run collision, or a failed/ambiguous create. A
+  // claimed key is never proof of obsolescence, so its owned comments stay.
+  const currentKeys = new Set(findings.map((finding) => markerKeyForFinding(finding, meta)));
   const confirmedKeys = new Set<string>();
   const canonicalIds = new Map<string, number>();
   const pending: PublishableCandidate[] = [];
@@ -264,8 +276,9 @@ async function publishAccepted(
   // Reconciliation is destructive: it runs only after a fully successful
   // publish pass and only when the pipeline explicitly opened the gate (the
   // pipeline owns the run-wide zero-inconclusive completeness proof).
-  const deletable = collectDeletableRoots(inventory, currentKeys, confirmedKeys, canonicalIds, isOwned);
-  if (deletable.length === 0) return { published, skipped, failures, runFailures };
+  const policy: CleanupPolicy = { currentKeys, confirmedKeys, canonicalIds, isOwned };
+  const planned = collectDeletableRoots(inventory, policy);
+  if (planned.length === 0) return { published, skipped, failures, runFailures };
   if (context?.reconcileStale !== true || !publishClean) {
     // A create-pass run failure already explains the skip; adding a second
     // diagnostic here is noise, so record the skip only when unexplained.
@@ -277,41 +290,71 @@ async function publishAccepted(
     }
     return { published, skipped, failures, runFailures };
   }
-  // Separate freshness recheck immediately before the first DELETE: pacing
-  // can leave a 10-20s gap since the pre-create check.
-  const recheck = await recheckFreshness(api, meta);
-  if (recheck !== undefined) {
-    runFailures.push(recheck);
-    return { published, skipped, failures, runFailures };
-  }
-  const childrenById = indexReplies(inventory);
+  // Plan targets come from the pre-create inventory, so every DELETE first
+  // revalidates its target against a fresh complete snapshot: still present,
+  // still a root, still ours, still carrying the planned markers, and with no
+  // human or unknown-author reply anywhere in its thread. GitHub has no
+  // conditional delete, so a reply or head change landing between the
+  // snapshot and the DELETE is a residual TOCTOU window this narrows but
+  // cannot close (ADR 0045 addendum).
   let deletes = 0;
+  let attempts = 0;
   let incompleteRecorded = false;
   const recordIncomplete = (cause?: PublishRunFailure): void => {
-    if (!incompleteRecorded) {
-      incompleteRecorded = true;
-      runFailures.push({
-        code: "reconciliation_incomplete",
-        message:
-          cause === undefined
-            ? "stale comment reconciliation incomplete; some owned comments remain"
-            : `stale comment reconciliation incomplete; some owned comments remain (inventory refresh failed: ${cause.code})`,
-      });
-    }
+    if (incompleteRecorded) return;
+    incompleteRecorded = true;
+    runFailures.push({
+      code: "reconciliation_incomplete",
+      message:
+        cause === undefined
+          ? "stale comment reconciliation incomplete; some owned comments remain"
+          : `stale comment reconciliation incomplete; some owned comments remain (cleanup stopped: ${cause.code})`,
+    });
   };
-  for (const root of deletable) {
+  for (const root of planned) {
     if (deletes >= MAX_DELETE_PER_RUN) {
       recordIncomplete();
       break;
     }
-    // Reply-safe rule: any non-CodeBleach or unknown-author reply vetoes
-    // deletion of the root; no reply is ever deleted independently.
-    const replies = childrenById.get(root.id) ?? [];
+    // Skipped roots retire nothing and stay unbudgeted by `deletes`, so cap
+    // attempts separately or a wall of vetoed roots never stops reading.
+    if (attempts >= MAX_CLEANUP_ATTEMPTS) {
+      recordIncomplete();
+      break;
+    }
+    attempts += 1;
+    // Pacing first keeps the freshness and inventory reads as close to the
+    // DELETE as the client allows; a skipped target wastes one interval.
+    await pace();
+    // State/SHA drift during a multi-delete cleanup stops every later DELETE.
+    const drift = await recheckFreshness(api, meta);
+    if (drift !== undefined) {
+      runFailures.push(drift);
+      return { published, skipped, failures, runFailures };
+    }
+    // A skipped root (vanished, re-authored, re-marked, vetoed) never carries
+    // its snapshot into the next iteration: each DELETE revalidates against
+    // its own complete fetch, so the staleness window stays one round-trip no
+    // matter how many planned roots are skipped.
+    let current: ReviewCommentRecord[];
+    try {
+      current = await refreshInventory(api, meta);
+    } catch (error) {
+      recordIncomplete(toRunFailure(error));
+      break;
+    }
+    const live = findLiveRoot(current, root, policy);
+    // The target is no longer the stale comment this plan described (already
+    // reconciled, re-parented, re-authored, or re-marked): retire nothing.
+    if (live === undefined) continue;
+    // Any human or unknown-author reply in the thread vetoes the root; a
+    // CodeBleach-authored reply never does. Replies are never deleted on their
+    // own, so a vetoed thread stays whole.
+    const replies = collectReplySubtree(live.id, indexReplies(current));
     if (replies.some((reply) => !isOwned(reply))) {
       recordIncomplete();
       continue;
     }
-    await pace();
     try {
       await api.deleteReviewComment({ owner: meta.owner, repo: meta.repo, commentId: root.id });
       writesSoFar += 1;
@@ -321,21 +364,27 @@ async function publishAccepted(
       if (error instanceof AmbiguousGitHubWriteError) {
         // Fail closed on refresh failure (assume still there), but keep the
         // refresh cause (closed code only) instead of swallowing it.
+        let stillThere = true;
         let refreshFailure: PublishRunFailure | undefined;
-        const stillThere = await refreshInventory(api, meta).then(
-          (refresh) => refresh.some((record) => record.id === root.id),
-          (refreshError) => {
-            if (refreshError instanceof GitHubApiError) refreshFailure = refreshError.runFailure;
-            return true;
-          },
-        );
+        try {
+          const refresh = await refreshInventory(api, meta);
+          stillThere = refresh.some((record) => record.id === root.id);
+        } catch (refreshError) {
+          if (refreshError instanceof GitHubApiError) refreshFailure = refreshError.runFailure;
+          else throw refreshError;
+        }
         if (stillThere) {
           recordIncomplete(refreshFailure);
           break;
         }
         deletes += 1;
-      } else if (error instanceof GitHubApiError) {
+      } else if (error instanceof RejectedGitHubWriteError) {
+        // A rejected DELETE retires nothing; stop instead of retrying or
+        // moving on to another root.
         recordIncomplete();
+        break;
+      } else if (error instanceof GitHubApiError) {
+        recordIncomplete(error.runFailure);
         break;
       } else {
         throw error;
@@ -465,37 +514,74 @@ function indexReplies(inventory: ReviewCommentRecord[]): Map<number, ReviewComme
   return children;
 }
 
+/** Run-scoped inputs that decide whether an owned marker comment is obsolete. */
+interface CleanupPolicy {
+  readonly currentKeys: ReadonlySet<string>;
+  readonly confirmedKeys: ReadonlySet<string>;
+  readonly canonicalIds: ReadonlyMap<string, number>;
+  readonly isOwned: (record: ReviewCommentRecord) => boolean;
+}
+
 /**
- * Owned roots eligible for deletion: orphans (no marker claimed by any
- * current finding) plus duplicate-legacy extras for confirmed keys, excluding
- * each key's canonical current-head comment by id. Roots only — replies are
- * never deleted independently — and deterministic id order.
+ * Owned roots eligible for deletion, in the three-state marker model:
+ * proven-obsolete (no key claimed by a current accepted finding) plus
+ * duplicate-legacy extras for current-confirmed keys, excluding each key's
+ * canonical current-head comment by id. A root touching a current-unconfirmed
+ * key (target-ineligible, same-run collision, rejected/ambiguous create) is
+ * preserved. Roots only — replies are never deleted independently — and
+ * deterministic id order.
  */
-function collectDeletableRoots(
-  inventory: ReviewCommentRecord[],
-  currentKeys: Set<string>,
-  confirmedKeys: Set<string>,
-  canonicalIds: Map<string, number>,
-  isOwned: (record: ReviewCommentRecord) => boolean,
-): ReviewCommentRecord[] {
-  const deletable: ReviewCommentRecord[] = [];
-  for (const record of inventory) {
-    if (record.inReplyToId !== null) continue;
-    if (!isOwned(record)) continue;
-    const keys = parseMarkerKeys(record.body);
-    if (keys.length === 0) continue;
-    if (keys.every((key) => !currentKeys.has(key))) {
-      deletable.push(record);
-      continue;
-    }
-    // A record touching a current-but-unconfirmed key stays: its finding was
-    // never confirmed on this head, so nothing proves it obsolete.
-    if (keys.some((key) => currentKeys.has(key) && !confirmedKeys.has(key))) continue;
-    const isCanonical = keys.some((key) => canonicalIds.get(key) === record.id);
-    if (!isCanonical) deletable.push(record);
-  }
+function collectDeletableRoots(inventory: ReviewCommentRecord[], policy: CleanupPolicy): ReviewCommentRecord[] {
+  const deletable = inventory.filter((record) => isDeletableRoot(record, policy));
   deletable.sort((a, b) => a.id - b.id);
   return deletable;
+}
+
+/** Same policy as the plan, applied to one live record before each DELETE. */
+function isDeletableRoot(record: ReviewCommentRecord, policy: CleanupPolicy): boolean {
+  if (record.inReplyToId !== null) return false;
+  if (!policy.isOwned(record)) return false;
+  const keys = parseMarkerKeys(record.body);
+  if (keys.length === 0) return false;
+  if (keys.every((key) => !policy.currentKeys.has(key))) return true;
+  // A record touching a current-but-unconfirmed key stays: its finding was
+  // never confirmed on this head, so nothing proves it obsolete.
+  if (keys.some((key) => policy.currentKeys.has(key) && !policy.confirmedKeys.has(key))) return false;
+  return !keys.some((key) => policy.canonicalIds.get(key) === record.id);
+}
+
+/**
+ * Planned root revalidated against the live snapshot. Undefined means "retire
+ * nothing": the root was already reconciled or no longer matches the plan.
+ */
+function findLiveRoot(
+  snapshot: ReviewCommentRecord[],
+  planned: ReviewCommentRecord,
+  policy: CleanupPolicy,
+): ReviewCommentRecord | undefined {
+  const live = snapshot.find((record) => record.id === planned.id);
+  if (live === undefined || !isDeletableRoot(live, policy)) return undefined;
+  const plannedKeys = parseMarkerKeys(planned.body);
+  const liveKeys = parseMarkerKeys(live.body);
+  return plannedKeys.every((key) => liveKeys.includes(key)) ? live : undefined;
+}
+
+/** Every reply under a root, transitively; GitHub flattens threads, but never rely on it. */
+function collectReplySubtree(rootId: number, childrenById: Map<number, ReviewCommentRecord[]>): ReviewCommentRecord[] {
+  const replies: ReviewCommentRecord[] = [];
+  const visited = new Set<number>([rootId]);
+  const pending: number[] = [rootId];
+  while (pending.length > 0) {
+    const parentId = pending.pop();
+    if (parentId === undefined) continue;
+    for (const reply of childrenById.get(parentId) ?? []) {
+      if (visited.has(reply.id)) continue;
+      visited.add(reply.id);
+      replies.push(reply);
+      pending.push(reply.id);
+    }
+  }
+  return replies;
 }
 
 function defaultSleep(ms: number): Promise<void> {

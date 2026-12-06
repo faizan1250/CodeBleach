@@ -48,11 +48,16 @@ dependency, `PublishResult` is `{ published, skipped, failures }`.
    (file, symbol, category, normalized anchor quote) is not semantic identity
    — renames, moves, category edits, or anchor-quote edits mint a new marker,
    and the older marker is treated as obsolete during successful
-   reconciliation. No fuzzy or model-based matching in Phase 7.
+   reconciliation. No fuzzy or model-based matching in Phase 7. Each run's
+   current key set is claimed from every accepted finding's fingerprint
+   tuple, independently of whether that finding's comment could be posted
+   (P0-A addendum).
 5. **Collision behavior.** Same-run candidates sharing one marker key are all
    withheld with per-finding `marker_key_collision` (new reserved reason);
-   none may suppress another. Duplicate owned markers in inventory are legacy
-   state, cleaned only after one canonical current-head comment is confirmed.
+   none may suppress another. Withholding never retires the key: it stays
+   current-unconfirmed, so pre-existing owned comments carrying it are
+   preserved. Duplicate owned markers in inventory are legacy state, cleaned
+   only after one canonical current-head comment is confirmed.
 6. **Budgets.** At most 10 comment-create POST attempts per run (a duplicate
    already present consumes no slot; an ambiguous POST consumes one) and at
    most 10 cleanup DELETEs. Overflow stays posted-nowhere with a stable
@@ -93,13 +98,19 @@ dependency, `PublishResult` is `{ published, skipped, failures }`.
     a reconciliation phase, re-fetch PR metadata and re-verify open state
     plus base/head SHAs. Any change/close issues zero DELETEs and the
     matching `stale_*`/`pr_closed` run failure. No delete-phase check is
-    needed when nothing is eligible for deletion.
+    needed when nothing is eligible for deletion. The P0-B addendum extends
+    this recheck to every DELETE of the phase, because a multi-delete cleanup
+    can outlive the snapshot it was planned from.
 12. **Reply-safe deletion.** Group inventory by root comment via
     `in_reply_to_id`. A stale CodeBleach root with any non-CodeBleach or
     unknown-author reply is preserved with its whole thread; no reply is
     independently deleted; record `reconciliation_incomplete` and continue
     with unrelated eligible roots within budget. Ownership requires the
-    authenticated publisher identity, never the marker alone.
+    authenticated publisher identity, never the marker alone. The P0-B
+    addendum refreshes the complete inventory and revalidates the root
+    (existence, root status, ownership, planned markers, reply subtree)
+    immediately before each DELETE; the snapshot → DELETE race is a
+    documented residual limitation.
 13. **Freshness before write.** Pre-write: PR open, API `base.sha`/`head.sha`
     equal `meta`, `diff` SHAs equal `meta`, owner/repo/number match. Any
     mismatch posts zero comments with the matching stable failure. On a

@@ -174,6 +174,17 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
   new marker and the older one is treated as obsolete.
 - Same-run candidates sharing one marker key are all withheld with
   `marker_key_collision`; none may suppress another.
+- Three-state marker-key model (ADR 0045 D4/D5 addendum): a key is
+  **current-confirmed** when its canonical owned comment exists on the same
+  head/path/line (or was just created), **current-unconfirmed** when an
+  accepted finding claims it but no canonical comment is confirmed
+  (target-ineligible, same-run collision, rejected/ambiguous create), and
+  **proven-obsolete** when no accepted finding claims it. The current set is
+  claimed from every accepted finding's fingerprint tuple, never from model or
+  derived coordinates. Only proven-obsolete roots and duplicate-legacy extras
+  for current-confirmed keys are deleted; any root touching a
+  current-unconfirmed key is preserved, so withholding never deletes a
+  finding's existing comment.
 - Budgets: at most 10 comment-create POST attempts (an ambiguous attempt
   consumes one; an already-present duplicate consumes none) and at most 10
   cleanup DELETEs. Excess stale comments persist with
@@ -191,8 +202,8 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
 - Freshness: before any write, re-fetch the PR and require open state,
   `base.sha`/`head.sha` equal to `meta`, and owner/repo/number match; any
   mismatch posts zero comments with the matching `stale_*`/`pr_closed`/
-  `pr_identity_mismatch` failure. A separate recheck runs immediately
-  before the first DELETE of a reconciliation phase.
+  `pr_identity_mismatch` failure. The same recheck runs before every cleanup
+  DELETE, so drift during a multi-delete phase stops the remaining DELETEs.
 - Deletion gate: `PublishContext.reconcileStale` may be true only when
   context is complete, review status is complete, every submitted unit
   completed (`unitsFailed === 0`), and validation completed with zero
@@ -201,7 +212,17 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
   `reconciliation_skipped_incomplete_run`. Only comments verifiably authored
   by the authenticated publisher identity are ever deleted, and never a
   root with a non-CodeBleach/unknown-author reply (whole thread preserved,
-  `reconciliation_incomplete` recorded).
+  `reconciliation_incomplete` recorded). Every DELETE first refreshes the
+  complete inventory and revalidates the planned root: still present, still a
+  root, still ours, still carrying the planned markers, and with no
+  human/unknown-author reply in the whole reply subtree. Cleanup attempts are
+  capped independently of the delete budget (`MAX_CLEANUP_ATTEMPTS`, twice the
+  budget), so vetoed roots cannot multiply inventory sweeps without bound; the
+  cap records `reconciliation_incomplete`. A failed refresh
+  stops cleanup with `reconciliation_incomplete`. GitHub has no conditional
+  delete, so a reply landing between the refresh and the DELETE is a
+  documented residual TOCTOU window (ADR 0045 P0-B addendum), never claimed
+  as perfect race prevention.
 - `PublishResult.runFailures` (required, `[]` when none) carries the closed
   11-code union for PR-wide conditions; zero-finding runs still report
   permission/rate-limit/stale-head/API outages there. Legacy schema-v2
@@ -504,7 +525,7 @@ As-built by Phase 7 (workflow `.github/workflows/review.yml`, ADR 0045):
 - Permissions: `contents: read`, `pull-requests: write`. Nothing else.
 - `concurrency: { group: codebleach-pr-<PR number>, cancel-in-progress: true }`; job `timeout-minutes: 25`.
 - Checkout the trusted **base** SHA with `persist-credentials: false`, `fetch-depth: 0`; fetch the head commit object by exact SHA (raw-SHA fetch with a `pull/<n>/head` fallback, verified via `cat-file`) as Git data only — the head is never checked out and PR-head code is never executed. **Never run `bun install`, scripts, tests or builds from the reviewed code.** Subprocesses: only `git` (and optionally `rg`), via `Bun.spawn` with an args array (no shell strings), timeouts, output size caps.
-- Secrets: `OPENCODE_API_KEY` + `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` (Not-ZDR consent) and `GITHUB_TOKEN` via GitHub secrets, scoped to the review step only; a pre-step skips gracefully with a summary notice when the API key is unset. Never logged (logger redacts known secret values + patterns); token never enters `PrMeta`, artifacts, comments, or logs.
+- Secrets: `OPENCODE_API_KEY` and `GITHUB_TOKEN` via GitHub secrets, scoped to the review step only; the training consent is the repository Actions variable `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING`, and only its exact value `true` (plus a configured key) passes the pre-step gate. Missing, empty, or any other value skips before checkout with the reason in the job summary and exit 0 — no checkout, install, provider call, or publish. The CLI re-checks the exact match as defense in depth, and the gate passes the variable's actual value through (never a hard-coded `true`). Repository consent does not replace the OpenCode workspace training-data toggle; the two controls are independent. Never logged (logger redacts known secret values + patterns); token never enters `PrMeta`, artifacts, comments, or logs.
 - Failure policy: expected reviewer/provider outages must not block merging — log, upload artifact, exit 0 — but the run must not look green/empty: the always-run summary step reports the redacted counts and the stable failure codes. Invalid configuration exits non-zero; internal defects stay `INTERNAL`.
 - Upload `.reviewer-out/` as a workflow artifact (always when a live run was attempted, retention 7 days). The run artifact is diagnostic data only, never an executable input.
 

@@ -38,8 +38,12 @@ bun run src/cli/index.ts review --base <sha> --head <sha> --dry-run --no-llm
 
 Muse Spark 1.3 Contributor is not zero-data-retention: prompts/completions
 may train future models. Live review requires `OPENCODE_API_KEY` plus the
-explicit `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` opt-in (and the
-workspace training-data toggle). Findings are deterministically validated
+explicit `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` opt-in. In GitHub
+Actions that opt-in is the repository Actions variable of the same name:
+only the exact string `true` enables a live run, and a missing variable or
+API key skips the job with the reason in the job summary. Repository consent
+does not replace the separate OpenCode workspace training-data toggle; the
+workspace owner must still enable that independently. Findings are deterministically validated
 (diff/path/location/evidence/provenance/policy — no model calls, see
 `docs/validation.md`): a live `--dry-run` completes with
 accepted/rejected/inconclusive counts (details in `.reviewer-out/run.json`)
@@ -104,10 +108,8 @@ manual-only, Not-ZDR) runs the same shape against the live model; see
 
 - Architecture: `systemdesign.md`
 - Phase 1 plan: `implementation.md`
-- Phase 4 plan: `implementation-phase4.md`
-- Phase 5 plan: `implementation-phase5.md`
 - Phase 6 plan + as-built record: `implementation-phase6.md`
-- Phase 7 plan: `implementation-phase7.md`
+- Phase 7 plan + as-built record: `implementation-phase7.md`
 - Validation (deterministic checks, codes, `run.json` v2): `docs/validation.md`
 - Disposable-PR live smoke procedure (manual-only): `docs/disposable-pr-smoke.md`
 - Decisions: `docs/adr/` (Phase 4 freeze: `0020-phase4-freeze.md`; Phase 5 deterministic-only: `0028-phase5-deterministic-validation.md`, `0029-phase5-result-contract.md`, `0030-phase5-cli-docs-hardening.md`; Phase 7 publisher: `0045-phase7-github-publisher.md`)

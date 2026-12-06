@@ -3,7 +3,12 @@ import type { PublishContext } from "../../src/core/contracts.ts";
 import { AmbiguousGitHubWriteError, GitHubApiError, RejectedGitHubWriteError } from "../../src/github/client.ts";
 import type { GitHubApi, PullRequestSnapshot, ReviewCommentRecord } from "../../src/github/client.ts";
 import { computeMarkerKey } from "../../src/github/comments.ts";
-import { MAX_DELETE_PER_RUN, WRITE_PACING_MS, createGitHubPublisher } from "../../src/github/publish.ts";
+import {
+  MAX_CLEANUP_ATTEMPTS,
+  MAX_DELETE_PER_RUN,
+  WRITE_PACING_MS,
+  createGitHubPublisher,
+} from "../../src/github/publish.ts";
 import type {
   AcceptedValidatedFinding,
   ChangedFile,
@@ -517,6 +522,63 @@ describe("github publisher reconciliation", () => {
     ]);
   });
 
+  test("same-marker collision preserves the existing owned comment", async () => {
+    const existing = ownedRecord(11, "same");
+    const { result, calls } = await runPublish(
+      { listResults: [[existing]] },
+      [finding({ fingerprint: "same" }), finding({ fingerprint: "same" })],
+      { context: { reconcileStale: true } },
+    );
+    expect(result).toMatchObject({
+      published: 0,
+      skipped: 2,
+      failures: [
+        { file: "src/a.ts", line: 10, reason: "marker_key_collision" },
+        { file: "src/a.ts", line: 10, reason: "marker_key_collision" },
+      ],
+      runFailures: [],
+    });
+    expect(kinds(calls)).not.toContain("create");
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  test("target-ineligible finding preserves the existing owned comment", async () => {
+    const existing = ownedRecord(11, "fp-1");
+    const { result, calls } = await runPublish({ listResults: [[existing]] }, [finding({ targetLine: 99 })], {
+      context: { reconcileStale: true },
+    });
+    expect(result).toMatchObject({
+      published: 0,
+      skipped: 1,
+      failures: [{ file: "src/a.ts", line: 99, reason: "target_line_not_commentable" }],
+      runFailures: [],
+    });
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  // Pinned coverage, not a P0-A regression: this finding already claimed its key
+  // pre-fix. The regressions are the collision, target-gate, and obsolete-cleanup
+  // cases, which do fail on pre-fix code.
+  test("failed create preserves the finding's existing owned comment", async () => {
+    const existing = ownedRecord(11, "fp-1", { commitId: OLD });
+    const rejected = new RejectedGitHubWriteError({ operation: "create review comment", status: 422 });
+    const { result, calls } = await runPublish({ listResults: [[existing]], createResults: [rejected] }, [finding()], {
+      context: { reconcileStale: true },
+    });
+    expect(result.failures).toEqual([{ file: "src/a.ts", line: 10, reason: "comment_write_rejected" }]);
+    expect(kinds(calls)).not.toContain("delete");
+  });
+
+  test("ineligible finding keeps its comment while an obsolete comment is cleaned", async () => {
+    const kept = ownedRecord(11, "fp-1");
+    const obsolete = ownedRecord(12, "old-fp", { commitId: OLD });
+    const { result, calls } = await runPublish({ listResults: [[kept, obsolete]] }, [finding({ targetLine: 99 })], {
+      context: { reconcileStale: true },
+    });
+    expect(result).toMatchObject({ published: 0, skipped: 1, runFailures: [] });
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 12 } }]);
+  });
+
   test("human reply vetoes root deletion only", async () => {
     const vetoed = ownedRecord(1, "old-a", { commitId: OLD });
     const reply = record(2, { authorLogin: "human", inReplyToId: 1 });
@@ -569,6 +631,20 @@ describe("github publisher reconciliation", () => {
     expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
   });
 
+  test("cleanup attempt budget bounds skipped roots", async () => {
+    const stale = Array.from({ length: MAX_CLEANUP_ATTEMPTS + 1 }, (_, i) =>
+      ownedRecord(i + 1, `old-${i}`, { commitId: OLD }),
+    );
+    const replies = stale.map((root) => record(root.id + 1000, { authorLogin: "human", inReplyToId: root.id }));
+    const { result, calls } = await runPublish({ listResults: [[...stale, ...replies]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    // Initial inventory plus one refresh per attempted root, capped.
+    expect(calls.filter((call) => call.kind === "list")).toHaveLength(1 + MAX_CLEANUP_ATTEMPTS);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
   test("ambiguous delete with marker remaining stops cleanup", async () => {
     const first = ownedRecord(1, "old-a", { commitId: OLD });
     const second = ownedRecord(2, "old-b", { commitId: OLD });
@@ -594,7 +670,8 @@ describe("github publisher reconciliation", () => {
     const failedRefresh = new AmbiguousGitHubWriteError({ operation: "delete review comment", status: 500 });
     const { result, calls } = await runPublish(
       {
-        listResults: [[first, second], apiError("rate_limited")],
+        // pre-delete snapshot succeeds; only the post-delete refresh fails.
+        listResults: [[first, second], [first, second], apiError("rate_limited")],
         deleteResults: [failedRefresh],
       },
       [],
@@ -639,5 +716,175 @@ describe("github publisher reconciliation", () => {
     const { result, calls } = await runPublish({ loginResult: apiError("github_unavailable") }, [finding()]);
     expect(result).toMatchObject({ published: 0, runFailures: [{ code: "github_unavailable" }] });
     expect(kinds(calls)).not.toContain("create");
+  });
+});
+
+describe("github publisher cleanup revalidation", () => {
+  test("reply added after inventory vetoes deletion", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const reply = record(2, { authorLogin: "human", inReplyToId: 1 });
+    const { result, calls } = await runPublish({ listResults: [[root], [root, reply]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("reply posted during cleanup vetoes the remaining root", async () => {
+    const first = ownedRecord(1, "old-a", { commitId: OLD });
+    const second = ownedRecord(2, "old-b", { commitId: OLD });
+    const reply = record(3, { authorLogin: "human", inReplyToId: 2 });
+    const { result, calls } = await runPublish(
+      {
+        listResults: [
+          [first, second],
+          [first, second],
+          [first, second, reply],
+        ],
+      },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 1 } }]);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("reply arriving after a vetoed root vetoes the next delete", async () => {
+    const answered = ownedRecord(1, "old-a", { commitId: OLD });
+    const target = ownedRecord(2, "old-b", { commitId: OLD });
+    const earlyReply = record(3, { authorLogin: "human", inReplyToId: 1 });
+    const lateReply = record(4, { authorLogin: "human", inReplyToId: 2 });
+    const { result, calls } = await runPublish(
+      {
+        listResults: [
+          [answered, target, earlyReply],
+          [answered, target, earlyReply],
+          [answered, target, earlyReply, lateReply],
+        ],
+      },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("nested reply under a bot reply still vetoes", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const botReply = record(2, { authorLogin: BOT, inReplyToId: 1 });
+    const nestedHumanReply = record(3, { authorLogin: "human", inReplyToId: 2 });
+    const { result, calls } = await runPublish({ listResults: [[root, botReply, nestedHumanReply]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("inventory refresh failure before cleanup keeps every root", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const { result, calls } = await runPublish({ listResults: [[root], apiError("rate_limited")] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([
+      { code: "reconciliation_incomplete", message: expect.stringContaining("rate_limited") },
+    ]);
+  });
+
+  test("inventory refresh failure mid-cleanup stops remaining deletes", async () => {
+    const first = ownedRecord(1, "old-a", { commitId: OLD });
+    const second = ownedRecord(2, "old-b", { commitId: OLD });
+    const { result, calls } = await runPublish(
+      { listResults: [[first, second], [first, second], apiError("github_unavailable")] },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 1 } }]);
+    expect(result.runFailures).toEqual([
+      { code: "reconciliation_incomplete", message: expect.stringContaining("github_unavailable") },
+    ]);
+  });
+
+  test("ownership change preserves the root", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const reauthored = { ...root, authorLogin: "someone-else" };
+    const { result, calls } = await runPublish({ listResults: [[root], [reauthored]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([]);
+  });
+
+  test("root removed before cleanup counts as reconciled", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const { result, calls } = await runPublish({ listResults: [[root], []] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([]);
+  });
+
+  test("marker removed after inventory preserves the root", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const edited = { ...root, body: "marker stripped by an edit" };
+    const { result, calls } = await runPublish({ listResults: [[root], [edited]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([]);
+  });
+
+  test("target reclassified as a reply is never deleted", async () => {
+    const root = ownedRecord(1, "old-a", { commitId: OLD });
+    const reattached = { ...root, inReplyToId: 99 };
+    const { result, calls } = await runPublish({ listResults: [[root], [reattached]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    expect(result.runFailures).toEqual([]);
+  });
+
+  test("mixed reply states delete only unvetoed roots", async () => {
+    const vetoedRoot = ownedRecord(1, "old-a", { commitId: OLD });
+    const botRepliedRoot = ownedRecord(2, "old-b", { commitId: OLD });
+    const cleanRoot = ownedRecord(3, "old-c", { commitId: OLD });
+    const humanReply = record(4, { authorLogin: "human", inReplyToId: 1 });
+    const botReply = record(5, { authorLogin: BOT, inReplyToId: 2 });
+    const { result, calls } = await runPublish(
+      { listResults: [[vetoedRoot, botRepliedRoot, cleanRoot, humanReply, botReply]] },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([
+      { kind: "delete", input: { commentId: 2 } },
+      { kind: "delete", input: { commentId: 3 } },
+    ]);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("head drift before a later delete stops cleanup", async () => {
+    const first = ownedRecord(1, "old-a", { commitId: OLD });
+    const second = ownedRecord(2, "old-b", { commitId: OLD });
+    const { result, calls } = await runPublish(
+      {
+        snapshotResults: [snapshot(), snapshot(), snapshot({ headSha: HEAD2 })],
+        listResults: [[first, second]],
+      },
+      [],
+      { context: { reconcileStale: true } },
+    );
+    expect(calls.filter((call) => call.kind === "delete")).toEqual([{ kind: "delete", input: { commentId: 1 } }]);
+    expect(result.runFailures).toEqual([{ code: "stale_head_sha", message: expect.any(String) }]);
+  });
+
+  test("rejected delete stops cleanup", async () => {
+    const first = ownedRecord(1, "old-a", { commitId: OLD });
+    const second = ownedRecord(2, "old-b", { commitId: OLD });
+    const rejected = new RejectedGitHubWriteError({ operation: "delete review comment", status: 422 });
+    const { result, calls } = await runPublish({ listResults: [[first, second]], deleteResults: [rejected] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(calls.filter((call) => call.kind === "delete")).toHaveLength(1);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
   });
 });
