@@ -164,23 +164,32 @@ These cover the destructive-cleanup and consent fixes. Several are reliable to
 reproduce live; the rest are marked CI-covered because inducing the failure on
 real GitHub is not deterministic.
 
-### H1 - Withheld finding preserves its existing comment
+### H1 - Withheld finding preserves its existing comment (CI-covered)
 
 Goal: a finding that cannot be posted must not have its prior comment deleted.
 
-1. Establish a CodeBleach comment for the seeded finding (S1).
-2. Push a commit that withholds the finding from the target gate while keeping
-   the same accepted finding, for example move the defective line into an
-   unchanged hunk so it is not in `commentableLines`.
-3. Run the workflow with a complete, zero-inconclusive review.
-4. Confirm the prior owned comment is preserved (no DELETE), the run reports a
-   target-gate reason or `marker_key_collision` for that finding, and any
-   unrelated proven-obsolete bot comment is still cleaned.
-5. Changing file path, symbol, category, or the anchor quote mints a new marker
-   key, so the old comment is then proven-obsolete and deleted by design - that
-   is S4, not H1. Only fingerprint-stable withholding demonstrates preservation.
-6. CI coverage: `github-publisher.test.ts` target-ineligible and collision
-   preservation cases (a failed or ambiguous create also deletes nothing).
+There is no valid live recipe for the target gate: acceptance already requires
+a commentable target from the same diff, and hunk context lines count as
+commentable (`src/diff/positions.ts`). Moving the defective line either leaves
+it eligible (accepted, eligible -> new comment posted, old copy deleted as
+canonical-superseded) or drops it out of the diff (rejected -> key unclaimed ->
+proven-obsolete -> deleted). Both end in a DELETE, so a live H1 would record a
+deterministic false FAIL. The target-gate withhold therefore cannot fire for a
+validator-accepted finding.
+
+Record BLOCKED for a live H1 and cite the unit-preserved cases in
+`github-publisher.test.ts`:
+
+- target-ineligible finding preserves the existing owned comment;
+- same-marker collision preserves the existing owned comment;
+- failed create preserves the finding's existing owned comment, and an
+  ineligible finding keeps its comment while unrelated obsolete roots are still
+  cleaned.
+
+The only operator-inducible withholding path on a real PR is the foreign-marker
+/ ownership-ambiguous case (H6), not the target gate. Changing file path,
+symbol, category, or the anchor quote mints a new marker key, so the old comment
+is then proven-obsolete and deleted by design - that is S4, not H1.
 
 ### H2 - Human reply during cleanup
 
@@ -259,7 +268,7 @@ the pipeline gate tests if not observed.
 | Same-head dedupe, new-head refresh | mocked integration | S3/S4 |
 | Freshness (pre-write, pre-delete), stale head | unit | S5 |
 | Reply veto, per-DELETE revalidation, TOCTOU bounds | unit | S6/H2 |
-| Withheld-finding preservation, collision, ownership ambiguity | unit | H1/H6 |
+| Withheld-finding preservation, collision, ownership ambiguity | unit | H6 |
 | Budgets, inventory cap, ambiguous writes, retries | unit | H4/H5 (optional) |
 | Consent/key gate and privileged-step gating | static | H3 |
 | Fork/Dependabot guard, permissions, no `pull_request_target` | static | S7 |
@@ -301,7 +310,7 @@ BLOCKED scenario needs its CI or reason noted.
 | S7 | Fork/Dependabot skip | job skipped, no secrets | | | |
 | S8 | Dry-run/offline | exit 0, no writes | | | |
 | S9 | Summary/annotation/artifact | counts correct, one annotation | | | |
-| H1 | Withheld-finding preservation | prior comment kept | | | |
+| H1 | Withheld-finding preservation (CI-only) | BLOCKED; cite unit cases | | | |
 | H2 | Mid-cleanup human reply | thread kept, incomplete code | | | |
 | H3 | Consent skip | skipped green, no work | | | |
 | H4 | Inventory/ambiguous write | BLOCKED unless induced | | | |

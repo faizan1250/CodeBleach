@@ -188,6 +188,12 @@ validation:
 - Delete budget: at most 10 `DELETE` requests per run
   (`MAX_DELETE_PER_RUN`). Remaining roots stay in place with
   `reconciliation_incomplete`.
+- Cleanup attempt budget: at most 20 planned-root attempts
+  (`MAX_CLEANUP_ATTEMPTS`, twice the delete budget). A vetoed or vanished root
+  consumes no DELETE slot but still costs one freshness read plus one inventory
+  sweep, so this bounds the read fan-out; the cap retires nothing further and
+  records `reconciliation_incomplete`. Reads are not paced separately: a
+  throttled GET fails closed through the existing retry/rate-limit mapping.
 - Pacing: at least 1,000 ms (`WRITE_PACING_MS`) between consecutive mutating
   requests, applied before freshness/inventory reads so the validation-to-
   DELETE window stays as short as the client allows. Sleeper is injectable;
@@ -285,7 +291,7 @@ accumulate; there is no bulk-cleanup command in Phase 7.
 
 Deletion ladder, per planned root:
 
-1. Budget check (`< 10` DELETEs).
+1. Budget checks (`< 10` DELETEs, `< MAX_CLEANUP_ATTEMPTS` planned roots).
 2. Pacing, then PR freshness recheck (state, identity, SHAs).
 3. Fresh complete inventory fetch, one per planned root: a skipped root
    (vanished, re-authored, re-marked, or vetoed) never carries its snapshot
@@ -405,9 +411,9 @@ SHA.
 
 ### 7.4 Runtime bounds
 
-25-minute job timeout; 10 create attempts, 10 deletes, 1s pacing, 3 GET
-attempts inside a 10s wait budget, and a 20-page inventory cap. A publish run
-is therefore bounded even against a slow or flaky API.
+25-minute job timeout; 10 create attempts, 10 deletes, 20 cleanup attempts, 1s
+pacing, 3 GET attempts inside a 10s wait budget, and a 20-page inventory cap.
+A publish run is therefore bounded even against a slow or flaky API.
 
 ### 7.5 Workflow behavior
 
@@ -440,7 +446,7 @@ gate on their own.
 |---|---|---|
 | Transport, retry, ambiguity, parsing, inventory cap | `tests/unit/github-client.test.ts` | 32 |
 | Renderer, sanitization, marker, target gate, collisions | `tests/unit/github-comments.test.ts` | 27 |
-| Publisher policy, freshness, dedupe, budgets, reconciliation, hardening | `tests/unit/github-publisher.test.ts` | 57 |
+| Publisher policy, freshness, dedupe, budgets, reconciliation, hardening | `tests/unit/github-publisher.test.ts` | 58 |
 | Env metadata parsing | `tests/unit/pr-meta.test.ts` | 5 |
 | `PublishResult` contract / legacy normalization | `tests/unit/publish-contract.test.ts` | 5 |
 | CLI publisher wiring and preflight | `tests/unit/cli-publish-wiring.test.ts` | 6 |

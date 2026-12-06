@@ -215,7 +215,10 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
   `reconciliation_incomplete` recorded). Every DELETE first refreshes the
   complete inventory and revalidates the planned root: still present, still a
   root, still ours, still carrying the planned markers, and with no
-  human/unknown-author reply in the whole reply subtree. A failed refresh
+  human/unknown-author reply in the whole reply subtree. Cleanup attempts are
+  capped independently of the delete budget (`MAX_CLEANUP_ATTEMPTS`, twice the
+  budget), so vetoed roots cannot multiply inventory sweeps without bound; the
+  cap records `reconciliation_incomplete`. A failed refresh
   stops cleanup with `reconciliation_incomplete`. GitHub has no conditional
   delete, so a reply landing between the refresh and the DELETE is a
   documented residual TOCTOU window (ADR 0045 P0-B addendum), never claimed

@@ -4,7 +4,7 @@ Date: 2026-12-06
 
 Status: Informational note for the Phase 7 hardening fix (P0-B). Not a new
 ADR, not a contract change. `Publisher.publish`, `PublishResult`, and the
-failure-code union are unchanged; ADR 0045 D11/D12 gain the clarification
+failure-code union are unchanged; ADR 0045 D6/D11/D12 gain the clarification
 below. ADR numbering is unchanged.
 
 ## Correction
@@ -31,6 +31,11 @@ Rules now in force, per DELETE:
   Replies are never deleted on their own, so a vetoed thread stays whole.
 - **Vanished or reshaped targets** are neither deleted nor reported: nothing
   is left to reconcile under the plan.
+- **Attempt budget.** A skipped root consumes no DELETE budget but still costs
+  one freshness read plus one full inventory sweep, so attempts are capped
+  separately at `MAX_CLEANUP_ATTEMPTS` (twice the delete budget). Hitting the
+  cap retires nothing further and records `reconciliation_incomplete`; the
+  request count per run stays bounded however many planned roots are vetoed.
 - **Freshness.** The PR is re-fetched before every DELETE (state, identity,
   base/head SHA); any drift stops the remaining DELETEs with the matching
   stable failure. Any refresh write pacing is unchanged: at most 10 DELETEs
