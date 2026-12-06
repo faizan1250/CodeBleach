@@ -98,13 +98,19 @@ dependency, `PublishResult` is `{ published, skipped, failures }`.
     a reconciliation phase, re-fetch PR metadata and re-verify open state
     plus base/head SHAs. Any change/close issues zero DELETEs and the
     matching `stale_*`/`pr_closed` run failure. No delete-phase check is
-    needed when nothing is eligible for deletion.
+    needed when nothing is eligible for deletion. The P0-B addendum extends
+    this recheck to every DELETE of the phase, because a multi-delete cleanup
+    can outlive the snapshot it was planned from.
 12. **Reply-safe deletion.** Group inventory by root comment via
     `in_reply_to_id`. A stale CodeBleach root with any non-CodeBleach or
     unknown-author reply is preserved with its whole thread; no reply is
     independently deleted; record `reconciliation_incomplete` and continue
     with unrelated eligible roots within budget. Ownership requires the
-    authenticated publisher identity, never the marker alone.
+    authenticated publisher identity, never the marker alone. The P0-B
+    addendum refreshes the complete inventory and revalidates the root
+    (existence, root status, ownership, planned markers, reply subtree)
+    immediately before each DELETE; the snapshot → DELETE race is a
+    documented residual limitation.
 13. **Freshness before write.** Pre-write: PR open, API `base.sha`/`head.sha`
     equal `meta`, `diff` SHAs equal `meta`, owner/repo/number match. Any
     mismatch posts zero comments with the matching stable failure. On a

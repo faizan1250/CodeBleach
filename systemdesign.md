@@ -202,8 +202,8 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
 - Freshness: before any write, re-fetch the PR and require open state,
   `base.sha`/`head.sha` equal to `meta`, and owner/repo/number match; any
   mismatch posts zero comments with the matching `stale_*`/`pr_closed`/
-  `pr_identity_mismatch` failure. A separate recheck runs immediately
-  before the first DELETE of a reconciliation phase.
+  `pr_identity_mismatch` failure. The same recheck runs before every cleanup
+  DELETE, so drift during a multi-delete phase stops the remaining DELETEs.
 - Deletion gate: `PublishContext.reconcileStale` may be true only when
   context is complete, review status is complete, every submitted unit
   completed (`unitsFailed === 0`), and validation completed with zero
@@ -212,7 +212,14 @@ As-built across P7-00–P7-06 (normative: ADR 0045; plan
   `reconciliation_skipped_incomplete_run`. Only comments verifiably authored
   by the authenticated publisher identity are ever deleted, and never a
   root with a non-CodeBleach/unknown-author reply (whole thread preserved,
-  `reconciliation_incomplete` recorded).
+  `reconciliation_incomplete` recorded). Every DELETE first refreshes the
+  complete inventory and revalidates the planned root: still present, still a
+  root, still ours, still carrying the planned markers, and with no
+  human/unknown-author reply in the whole reply subtree. A failed refresh
+  stops cleanup with `reconciliation_incomplete`. GitHub has no conditional
+  delete, so a reply landing between the refresh and the DELETE is a
+  documented residual TOCTOU window (ADR 0045 P0-B addendum), never claimed
+  as perfect race prevention.
 - `PublishResult.runFailures` (required, `[]` when none) carries the closed
   11-code union for PR-wide conditions; zero-finding runs still report
   permission/rate-limit/stale-head/API outages there. Legacy schema-v2
