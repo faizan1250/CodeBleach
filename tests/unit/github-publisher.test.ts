@@ -3,7 +3,12 @@ import type { PublishContext } from "../../src/core/contracts.ts";
 import { AmbiguousGitHubWriteError, GitHubApiError, RejectedGitHubWriteError } from "../../src/github/client.ts";
 import type { GitHubApi, PullRequestSnapshot, ReviewCommentRecord } from "../../src/github/client.ts";
 import { computeMarkerKey } from "../../src/github/comments.ts";
-import { MAX_DELETE_PER_RUN, WRITE_PACING_MS, createGitHubPublisher } from "../../src/github/publish.ts";
+import {
+  MAX_CLEANUP_ATTEMPTS,
+  MAX_DELETE_PER_RUN,
+  WRITE_PACING_MS,
+  createGitHubPublisher,
+} from "../../src/github/publish.ts";
 import type {
   AcceptedValidatedFinding,
   ChangedFile,
@@ -623,6 +628,20 @@ describe("github publisher reconciliation", () => {
       context: { reconcileStale: true },
     });
     expect(calls.filter((call) => call.kind === "delete")).toHaveLength(MAX_DELETE_PER_RUN);
+    expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
+  });
+
+  test("cleanup attempt budget bounds skipped roots", async () => {
+    const stale = Array.from({ length: MAX_CLEANUP_ATTEMPTS + 1 }, (_, i) =>
+      ownedRecord(i + 1, `old-${i}`, { commitId: OLD }),
+    );
+    const replies = stale.map((root) => record(root.id + 1000, { authorLogin: "human", inReplyToId: root.id }));
+    const { result, calls } = await runPublish({ listResults: [[...stale, ...replies]] }, [], {
+      context: { reconcileStale: true },
+    });
+    expect(kinds(calls)).not.toContain("delete");
+    // Initial inventory plus one refresh per attempted root, capped.
+    expect(calls.filter((call) => call.kind === "list")).toHaveLength(1 + MAX_CLEANUP_ATTEMPTS);
     expect(result.runFailures).toEqual([{ code: "reconciliation_incomplete", message: expect.any(String) }]);
   });
 

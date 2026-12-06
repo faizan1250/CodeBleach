@@ -30,6 +30,13 @@ import type {
 /** Cleanup budget: at most 10 DELETE requests per run (ADR 0045 D6). */
 export const MAX_DELETE_PER_RUN = 10;
 
+/**
+ * Cleanup attempt budget: each planned root costs one freshness read plus one
+ * full inventory sweep, so vetoed or vanished roots multiply GETs without
+ * consuming the delete budget. Twice the delete budget bounds that fan-out.
+ */
+export const MAX_CLEANUP_ATTEMPTS = MAX_DELETE_PER_RUN * 2;
+
 /** Fixed pacing between consecutive mutating requests, in milliseconds. */
 export const WRITE_PACING_MS = 1000;
 
@@ -291,6 +298,7 @@ async function publishAccepted(
   // snapshot and the DELETE is a residual TOCTOU window this narrows but
   // cannot close (ADR 0045 addendum).
   let deletes = 0;
+  let attempts = 0;
   let incompleteRecorded = false;
   const recordIncomplete = (cause?: PublishRunFailure): void => {
     if (incompleteRecorded) return;
@@ -308,6 +316,13 @@ async function publishAccepted(
       recordIncomplete();
       break;
     }
+    // Skipped roots retire nothing and stay unbudgeted by `deletes`, so cap
+    // attempts separately or a wall of vetoed roots never stops reading.
+    if (attempts >= MAX_CLEANUP_ATTEMPTS) {
+      recordIncomplete();
+      break;
+    }
+    attempts += 1;
     // Pacing first keeps the freshness and inventory reads as close to the
     // DELETE as the client allows; a skipped target wastes one interval.
     await pace();
