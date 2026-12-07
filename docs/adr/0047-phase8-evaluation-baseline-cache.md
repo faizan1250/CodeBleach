@@ -141,14 +141,15 @@ Rules:
   `validate` means the corpus is structurally valid, not empirically
   accepted. Suite floor for `primary-v1`: 30 cases total, 10
   `historical-bug`, 10 `synthetic-bug`, 10 `clean`, at least 5 distinct
-  historical repositories, and at least 2 distinct expected categories
+  public historical repositories, and at least 2 distinct expected categories
   where the curated source examples support them. Category diversity is
   reported as a histogram; labels are never distorted and legitimate cases
   are never rejected to satisfy it. A source corpus that genuinely cannot
-  support a second category records that limitation in the baseline notes;
-  `category_coverage_low` is then advisory rather than blocking. Otherwise
-  a shortfall blocks readiness. `suiteReady: false` blocks full `live`
-  eligibility and every baseline gate/update.
+  support a second category records that limitation in `evals/README.md`; a
+  pending baseline stub states it in `reason`; an approved baseline, in its
+  review notes. `category_coverage_low` is then advisory rather than
+  blocking. Otherwise a shortfall blocks readiness. `suiteReady: false`
+  blocks full `live` eligibility and every baseline gate/update.
 
 ### D3. Fixture safety and deterministic materialization
 
@@ -161,13 +162,19 @@ Case directories are untrusted data even though they are committed.
 - Initial bounds: 200 files and 10 MiB per side, 1 MiB per file, path length
   at most 240 characters. Values are named constants with tests; raising them
   is a corpus-contract change.
-- Materialization uses one temporary Git repository per case and Git
-  plumbing, never worktree staging:
+- Materialization uses one temporary Git repository per case. Commits are
+  built from plumbing, never from a staged worktree; the head worktree is
+  populated only after both commits exist:
   1. `git init` in a fresh OS temp directory. Scrub inherited `GIT_DIR`,
      `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, and `GIT_ATTR_*`
-     variables, and point `core.excludesFile` and `core.attributesFile` at
-     empty files in that directory so no global ignore or attribute state
-     applies.
+     variables, and run every call with `GIT_CONFIG_NOSYSTEM=1`,
+     `GIT_ATTR_NOSYSTEM=1`, and an absolute `GIT_CONFIG_GLOBAL` pointing at
+     an empty file, so no user or system config can supply a filter,
+     attribute, or diff driver. Point `core.excludesFile` and
+     `core.attributesFile` at absolute empty files under `<temp>/.git/eval/`
+     (Git resolves these paths from the caller's cwd, which need not be the
+     repo) so no global ignore or attribute state applies. `GIT_INDEX_FILE`
+     is an absolute `<temp>/.git/eval/index-<side>`.
   2. Pin `core.autocrlf=false`, `core.eol=lf`, `core.symlinks=false`, and
      `commit.gpgsign=false`. Identity is
      `CodeBleach Eval <eval@codebleach.invalid>`; timestamps are
@@ -176,23 +183,42 @@ Case directories are untrusted data even though they are committed.
   3. Build each commit from exact fixture bytes: for every file in sorted
      path order, `git hash-object -w --no-filters --stdin` (raw bytes; no
      clean filter and no `.gitattributes` lookup), then
-     `git update-index --add --cacheinfo 100644,<blob>,<path>` against a
-     fresh `GIT_INDEX_FILE`, then `git write-tree` and `git commit-tree`;
-     the head commit's parent is base. `update-index --cacheinfo` never
-     consults `.gitignore`, so an ignored fixture file still enters the full
-     snapshot. Update `refs/heads/main` to head; materialization needs no
-     worktree checkout.
-  4. Record `git rev-parse` SHAs. The runner records actual SHAs; byte-stable
+     `git update-index --add --cacheinfo 100644,<blob>,<path>` against the
+     side's fresh `GIT_INDEX_FILE`, then `git write-tree` and
+     `git commit-tree`; the head commit's parent is base.
+     `update-index --cacheinfo` never consults `.gitignore`, so an ignored
+     fixture file still enters the full snapshot. Point `refs/heads/main`
+     and `HEAD` at head.
+  4. Materialize the head worktree the CLI reads: `git checkout-index -a -f`
+     from the head index writes every tracked path into the repository root,
+     so `<temp>/.reviewer.yml`, `.gitattributes`, and `.gitignore` on disk
+     are the head versions rather than missing; the CLI resolves the head
+     config, not defaults. The checkout is attribute-driven like any normal
+     checkout; committed blobs stay exact and unchanged by it. Step 1's
+     isolation leaves no filter or diff driver configured, so fixture
+     attributes can only transform bytes on checkout and cannot execute
+     anything.
+  5. Record `git rev-parse` SHAs. The runner records actual SHAs; byte-stable
      SHAs across OSes are required and tested on Windows, including a fixture
      whose root contains `.gitignore` (ignoring one committed file) and
      `.gitattributes` (`text`, `eol=lf`, `ident`). The test asserts every
      committed blob equals the fixture bytes and both SHAs are stable.
+     A required parity test uses a head `.reviewer.yml` that changes a rule
+     and a changed file marked `-diff` in the head `.gitattributes`. Against
+     a control repository built with ordinary `git init`, `git add`, and
+     `git commit` from the same fixture bytes, it asserts the on-disk
+     config, attribute, and ignore files match, `loadConfig(<temp repo>)`
+     resolves the fixture rule, `git diff` emits the same binary patch, and
+     `git check-ignore -q .reviewer-cache/` succeeds for a head `.gitignore`
+     that ignores it.
 - All Git calls are argv arrays through the existing bounded subprocess
   helper. Fixture code, package scripts, lifecycle hooks, tests, builds, and
   binaries are never executed. Network/remote Git operations are forbidden.
 - The fixture content hash is
   `sha256(canonicalJson({ base: [{path, bytes, sha256}, ...], head: [...] }))`
-  with entries sorted by path. It covers every file byte on both sides.
+  with entries sorted by path. `bytes` is each file's byte length and
+  `sha256` its lowercase hex content digest; file content itself is never
+  stored. The hash covers every file byte on both sides.
 - Temp repositories are removed in `finally`, including timeout, abort, and
   assertion failure paths.
 
@@ -239,8 +265,9 @@ Live execution:
 
 - Spawn the production CLI as a child process with argv only:
   `bun run src/cli/index.ts review --base <sha> --head <sha> --repo <temp>
-  --out <case-dir> --dry-run`. Never pass `--convention-advisory`,
-  `--no-llm`, or a publishing mode.
+  --out <case-dir> --dry-run` against the D3 temp repository, whose worktree
+  is materialized at head so config and attributes match production. Never
+  pass `--convention-advisory`, `--no-llm`, or a publishing mode.
 - Build the child environment from an allowlist: `PATH`, `PATHEXT`,
   `SystemRoot`, `WINDIR`, `ComSpec`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`,
   `TMPDIR`, `LANG`, `LC_ALL`, `OPENCODE_API_KEY`, and
@@ -443,12 +470,14 @@ Report:
   never reads the `local` scope. Head SHA is not in the root because
   exact-request reuse across head SHAs is intended; the completion is still
   re-normalized for the current head.
-- Before the first write, the runner verifies the cache root is ignored: when
-  the root lies inside a Git work tree, `git check-ignore -q` must succeed for
-  it or the run fails before provider work with `CONFIG_INVALID`
-  (`CACHE_ROOT_NOT_IGNORED`); a root outside any work tree needs no ignore
-  check. This keeps entries uncommittable even when the reviewed repository
-  lacks a `.reviewer-cache/` entry.
+- At cache open, before any read or write, the runner verifies the cache root
+  is ignored: when the root lies inside a Git work tree, `git check-ignore -q`
+  must succeed for it or the run fails before provider work with
+  `CONFIG_INVALID` (`CACHE_ROOT_NOT_IGNORED`); a root outside any work tree
+  needs no ignore check. Checking before reads matters because a root that
+  was ignored when an entry was written can become unignored later; a hit
+  must never be served from it. This keeps entries uncommittable even when
+  the reviewed repository lacks a `.reviewer-cache/` entry.
 - Entries are sensitive at rest. P8-06 documents local-only storage, `0600`
   files and `0700` directories where supported (and the Windows no-op), the
   30-day TTL and entry/byte bounds, the clear procedure (safe deletion of the
