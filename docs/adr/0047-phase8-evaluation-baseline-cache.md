@@ -151,6 +151,14 @@ Rules:
   blocking. Otherwise a shortfall blocks readiness. `suiteReady: false`
   blocks full `live` eligibility and every baseline gate/update.
 
+  A limitation is attested with the optional
+  `singleCategoryAttestation: { "rationale": "<non-blank, <=500 chars>" }`
+  manifest field, which the validator never infers. It has exactly one
+  effect: a `category_coverage_low` shortfall stops blocking `suiteReady`
+  when the attestation is present. It does not satisfy the suite floor,
+  clear `gold_pending`, or make `suiteReady` true on its own, and it must
+  match the limitation recorded in `evals/README.md`.
+
 ### D3. Fixture safety and deterministic materialization
 
 Case directories are untrusted data even though they are committed.

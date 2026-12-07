@@ -290,7 +290,7 @@ export const EvalCaseSchema = z
 // ADR 0047 D2: a genuine single-category corpus is advisory only when the
 // owner attests the limitation; the rationale is also recorded in the README.
 const SingleCategoryAttestationSchema = z.strictObject({
-  rationale: z.string().min(1).max(MAX_PROVENANCE_TEXT_CHARS),
+  rationale: z.string().trim().min(1).max(MAX_PROVENANCE_TEXT_CHARS),
 });
 
 export const ManifestSchema = z

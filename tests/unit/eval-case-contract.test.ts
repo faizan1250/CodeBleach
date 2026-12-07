@@ -269,6 +269,12 @@ describe("eval manifest parser", () => {
     ).toBe(false);
   });
 
+  test("rejects a whitespace-only attestation rationale", () => {
+    expect(
+      parseManifestJson(JSON.stringify({ ...manifest, singleCategoryAttestation: { rationale: " \t\n " } })).ok,
+    ).toBe(false);
+  });
+
   test("rejects malformed manifest JSON", () => {
     const result = parseManifestJson("[");
     expect(result.ok).toBe(false);
