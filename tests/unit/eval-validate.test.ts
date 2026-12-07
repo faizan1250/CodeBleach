@@ -27,20 +27,26 @@ async function writeSnapshot(root: string, files: Readonly<Record<string, string
 
 interface CorpusCaseSpec {
   readonly id: string;
-  readonly kind: "synthetic-bug" | "clean";
+  readonly kind: "historical-bug" | "synthetic-bug" | "clean";
   readonly language?: string;
   readonly base: Readonly<Record<string, string | Uint8Array>>;
   readonly head: Readonly<Record<string, string | Uint8Array>>;
   readonly expected?: ReadonlyArray<{ file: string; line: number; lineTolerance: number; category: string }>;
   readonly goldReview?: { status: string; reviewCount: number };
+  readonly repository?: string;
 }
 
-async function writeManifest(root: string, caseIds: readonly string[]): Promise<void> {
+const REAL_SHA = "0123456789abcdef0123456789abcdef01234567";
+
+async function writeManifest(root: string, caseIds: readonly string[], attestationRationale?: string): Promise<void> {
   const cases = [...caseIds].sort();
-  await writeFile(
-    join(root, "manifest.json"),
-    `${JSON.stringify({ schemaVersion: 1, suiteId: "primary-v1", cases }, null, 2)}\n`,
-  );
+  const manifest = {
+    schemaVersion: 1,
+    suiteId: "primary-v1",
+    cases,
+    ...(attestationRationale === undefined ? {} : { singleCategoryAttestation: { rationale: attestationRationale } }),
+  };
+  await writeFile(join(root, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 async function writeCorpusCase(root: string, spec: CorpusCaseSpec): Promise<string> {
@@ -49,13 +55,27 @@ async function writeCorpusCase(root: string, spec: CorpusCaseSpec): Promise<stri
   await writeSnapshot(join(caseDir, "head"), spec.head);
   const expected =
     spec.expected ?? (spec.kind === "clean" ? [] : [{ file: "src/a.ts", line: 1, lineTolerance: 0, category: "bug" }]);
+  const repository = spec.repository ?? "owner/eval-repo";
+  const provenance =
+    spec.kind === "historical-bug"
+      ? {
+          kind: "historical",
+          repository,
+          repositoryUrl: `https://github.com/${repository}`,
+          sourcePrUrl: `https://github.com/${repository}/pull/1`,
+          sourceFixCommit: REAL_SHA,
+          license: "MIT",
+          reconstruction: "reverse-fix",
+          attribution: "Unit-test case.",
+        }
+      : { kind: "authored", license: "MIT", note: "Unit-test case." };
   const caseJson = {
     schemaVersion: 1,
     id: spec.id,
     kind: spec.kind,
     language: spec.language ?? "typescript",
     fixture: { baseDir: "base", headDir: "head" },
-    provenance: { kind: "authored", license: "MIT", note: "Unit-test case." },
+    provenance,
     expected,
     goldReview: spec.goldReview ?? { status: "pending", reviewCount: 0 },
   };
@@ -87,6 +107,37 @@ async function runValidateProcess(root: string): Promise<number> {
   return child.exited;
 }
 
+interface FullCorpusOptions {
+  readonly secondCategory: boolean;
+}
+
+async function writeFullCorpus(root: string, options: FullCorpusOptions): Promise<string[]> {
+  const ids: string[] = [];
+  for (let index = 0; index < 10; index += 1) {
+    for (const [prefix, kind] of [
+      ["clean", "clean"],
+      ["synthetic", "synthetic-bug"],
+      ["historical", "historical-bug"],
+    ] as const) {
+      const id = `${prefix}-corpus-${index}`;
+      const expected =
+        options.secondCategory && index === 0 && kind !== "clean"
+          ? [{ file: "src/a.ts", line: 1, lineTolerance: 0, category: "null-handling" }]
+          : undefined;
+      await writeCorpusCase(root, {
+        id,
+        kind,
+        ...CHANGED_TYPESCRIPT,
+        ...(expected === undefined ? {} : { expected }),
+        repository: `owner/repo-${index % 5}`,
+        goldReview: { status: "adjudicated", reviewCount: 2 },
+      });
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 describe("eval corpus validation", () => {
   test("validates the committed template corpus without claiming readiness", async () => {
     const report = await validateCorpus(EVALS_ROOT);
@@ -105,6 +156,57 @@ describe("eval corpus validation", () => {
       expectedCategories: { "null-handling": 1 },
     });
     expect(report.corpusHash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("blocks readiness for an unattested single-category corpus", async () => {
+    const corpus = await makeCorpusRoot();
+    try {
+      const ids = await writeFullCorpus(corpus.root, { secondCategory: false });
+      await writeManifest(corpus.root, ids);
+      const report = await validateCorpus(corpus.root);
+      expect(report.issues).toEqual([]);
+      expect(report.suite.counts).toEqual({
+        total: 30,
+        historicalBug: 10,
+        syntheticBug: 10,
+        clean: 10,
+        historicalRepositories: 5,
+        expectedCategories: { bug: 20 },
+      });
+      expect(report.suite.codes).toEqual(["category_coverage_low"]);
+      expect(report.suiteReady).toBe(false);
+    } finally {
+      await corpus.cleanup();
+    }
+  });
+
+  test("accepts a single-category corpus with an owner attestation", async () => {
+    const corpus = await makeCorpusRoot();
+    try {
+      const ids = await writeFullCorpus(corpus.root, { secondCategory: false });
+      await writeManifest(corpus.root, ids, "The curated sources only contain bug defects.");
+      const report = await validateCorpus(corpus.root);
+      expect(report.issues).toEqual([]);
+      expect(report.suite.codes).toEqual(["category_coverage_low"]);
+      expect(report.suiteReady).toBe(true);
+    } finally {
+      await corpus.cleanup();
+    }
+  });
+
+  test("accepts a two-category corpus without attestation", async () => {
+    const corpus = await makeCorpusRoot();
+    try {
+      const ids = await writeFullCorpus(corpus.root, { secondCategory: true });
+      await writeManifest(corpus.root, ids);
+      const report = await validateCorpus(corpus.root);
+      expect(report.issues).toEqual([]);
+      expect(report.suite.counts.expectedCategories).toEqual({ bug: 18, "null-handling": 2 });
+      expect(report.suite.codes).toEqual([]);
+      expect(report.suiteReady).toBe(true);
+    } finally {
+      await corpus.cleanup();
+    }
   });
 
   test("reports a missing manifest", async () => {

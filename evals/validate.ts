@@ -165,6 +165,7 @@ function evaluateSuite(
   issuesCount: number,
   historicalRepositories: ReadonlySet<string>,
   categoryHistogram: ReadonlyMap<string, number>,
+  categoryCoverageAttested: boolean,
 ): { readonly suiteReady: boolean; readonly readiness: SuiteReadiness } {
   const historicalBug = cases.filter((entry) => entry.kind === "historical-bug").length;
   const syntheticBug = cases.filter((entry) => entry.kind === "synthetic-bug").length;
@@ -181,15 +182,19 @@ function evaluateSuite(
     historicalRepositories.size >= SUITE_FLOOR.historicalRepositories;
   const goldPending = cases.length > 0 && cases.some((entry) => entry.goldReview !== "adjudicated");
 
+  const categoryCoverageLow = categories.length < SUITE_FLOOR.expectedCategories;
   const codes: SuiteReadinessCode[] = [];
   if (!floorMet) codes.push("suite_floor_unmet");
   if (goldPending) codes.push("gold_pending");
-  if (categories.length < SUITE_FLOOR.expectedCategories) codes.push("category_coverage_low");
+  if (categoryCoverageLow) codes.push("category_coverage_low");
+
+  // ADR 0047 D2: labels are never distorted to satisfy a diversity quota, so a
+  // single-category corpus stays advisory only with an explicit owner
+  // attestation; otherwise the shortfall blocks readiness.
+  const categoryCoverageAccepted = !categoryCoverageLow || categoryCoverageAttested;
 
   return {
-    // category_coverage_low stays advisory: labels are never distorted to
-    // satisfy a diversity quota (ADR 0047 D2).
-    suiteReady: issuesCount === 0 && floorMet && !goldPending,
+    suiteReady: issuesCount === 0 && floorMet && !goldPending && categoryCoverageAccepted,
     readiness: {
       codes,
       counts: {
@@ -306,7 +311,13 @@ export async function validateCorpus(rootDir: string): Promise<CorpusValidation>
   }
 
   const sortedIssues = sortIssues(issues);
-  const evaluation = evaluateSuite(summaries, sortedIssues.length, historicalRepositories, categoryHistogram);
+  const evaluation = evaluateSuite(
+    summaries,
+    sortedIssues.length,
+    historicalRepositories,
+    categoryHistogram,
+    manifest.singleCategoryAttestation !== undefined,
+  );
   const corpusHash =
     sortedIssues.length === 0 && summaries.length === manifest.cases.length
       ? sha256Hex(

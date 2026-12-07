@@ -250,6 +250,25 @@ describe("eval manifest parser", () => {
     expect(parseManifestJson(JSON.stringify({ ...manifest, suiteId: "other" })).ok).toBe(false);
   });
 
+  test("parses an explicit single-category attestation", () => {
+    const attested = {
+      ...manifest,
+      singleCategoryAttestation: { rationale: "The curated sources only contain bug defects." },
+    };
+    expect(parseManifestJson(JSON.stringify(attested)).ok).toBe(true);
+    expect(parseManifestJson(JSON.stringify(manifest)).ok).toBe(true);
+  });
+
+  test("rejects a single-category attestation without a rationale", () => {
+    expect(parseManifestJson(JSON.stringify({ ...manifest, singleCategoryAttestation: { rationale: "" } })).ok).toBe(
+      false,
+    );
+    expect(parseManifestJson(JSON.stringify({ ...manifest, singleCategoryAttestation: {} })).ok).toBe(false);
+    expect(
+      parseManifestJson(JSON.stringify({ ...manifest, singleCategoryAttestation: { rationale: "x", extra: true } })).ok,
+    ).toBe(false);
+  });
+
   test("rejects malformed manifest JSON", () => {
     const result = parseManifestJson("[");
     expect(result.ok).toBe(false);

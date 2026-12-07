@@ -57,6 +57,11 @@ structurally valid corpus, even when `suiteReady` is `false`.
   directories under `cases/`. A missing directory or an unlisted directory is
   an error.
 - Case IDs match `^[a-z0-9][a-z0-9-]{2,63}$` and equal the directory name.
+- `singleCategoryAttestation` is normally absent. It is an explicit,
+  owner-authored `{ "rationale": "<limitation>" }` object used only when the
+  curated sources genuinely cannot support a second expected category; the
+  same limitation is recorded under [Single-category limitation](#single-category-limitation).
+  The validator never infers or defaults it.
 
 ## `case.json`
 
@@ -124,10 +129,10 @@ Fixtures are untrusted data even when committed.
 --no-filters`, `update-index --cacheinfo`, `write-tree`, `commit-tree`) in one
 temporary repository, then runs `checkout-index -a -f` so the CLI reads the
 head `.reviewer.yml`, `.gitattributes`, and `.gitignore`. Checkout attributes
-come from the head index, so an `eol` or `-diff` rule applies on disk while the
-committed blobs stay byte-exact. Identity, timestamps, messages, and line-ending
-configuration are pinned; the same fixture produces the same base/head SHAs on
-every OS, Windows included. The fixture content hash is
+come from the head index, so an `eol`, `ident`, or `-diff` rule applies on disk
+while the committed blobs stay byte-exact. Identity, timestamps, messages, and
+line-ending configuration are pinned; the same fixture produces the same
+base/head SHAs on every OS, Windows included. The fixture content hash is
 `sha256(canonicalJson({ base: [...], head: [...] }))` over
 `{path, bytes, sha256}` entries sorted by path; file content is never part of
 the hash.
@@ -140,14 +145,23 @@ Temporary repositories are removed in `finally` on failure and by the returned
 Structural validity and empirical readiness are separate.
 
 - `validate` exits `0` for a structurally valid corpus.
-- `suiteReady` is `false` when the floor is unmet or any gold review is
-  pending. Floor: 30 total, 10 per kind, 5 historical repositories.
+- `suiteReady` is `false` when the floor is unmet, any gold review is pending,
+  or a category shortfall is unattested. Floor: 30 total, 10 per kind, 5
+  historical repositories, 2 expected categories.
 - `category_coverage_low` is reported when fewer than two expected categories
-  exist. It is advisory: if the curated source genuinely cannot support a
-  second category, the owner records that limitation in this README (and in
-  the pending baseline `reason`); labels are never distorted to satisfy it.
+  exist. The shortfall **blocks readiness** unless the owner attests it:
+  `singleCategoryAttestation.rationale` in `manifest.json` plus the same
+  limitation under [Single-category limitation](#single-category-limitation).
+  Labels are never distorted to satisfy the histogram.
 - `suiteReady: false` blocks full live runs and baseline work. Green
   `validate` is not empirical acceptance.
+
+## Single-category limitation
+
+PENDING. No attestation is recorded. A corpus that genuinely cannot support a
+second expected category must add `singleCategoryAttestation` to
+`manifest.json` and record the owner-authored limitation here before
+`category_coverage_low` stops blocking `suiteReady`.
 
 ## Gold review
 

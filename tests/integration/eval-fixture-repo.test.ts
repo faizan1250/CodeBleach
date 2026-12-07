@@ -12,8 +12,8 @@ interface FixtureSpec {
   readonly head: Readonly<Record<string, string>>;
 }
 
-const ATTR_BASE = "*.ts text eol=lf\n*.crlf.txt text eol=crlf\n";
-const ATTR_HEAD = "*.ts text eol=lf\n*.crlf.txt text eol=crlf\nsrc/generated.ts -diff\n";
+const ATTR_BASE = "*.ts text eol=lf\n*.crlf.txt text eol=crlf\n*.id.txt ident\n";
+const ATTR_HEAD = "*.ts text eol=lf\n*.crlf.txt text eol=crlf\n*.id.txt ident\nsrc/generated.ts -diff\n";
 const IGNORE = ".reviewer-cache/\nignored.txt\n";
 const CONFIG_BASE = "version: 1\nrules:\n  - id: eval-rule\n    kind: convention\n    text: Base fixture rule.\n";
 const CONFIG_HEAD = "version: 1\nrules:\n  - id: eval-rule\n    kind: convention\n    text: Head fixture rule.\n";
@@ -24,6 +24,7 @@ const FIXTURE: FixtureSpec = {
     ".gitignore": IGNORE,
     ".reviewer.yml": CONFIG_BASE,
     "ignored.txt": "committed despite ignore\n",
+    "notes.id.txt": "before\n",
     "src/app.ts": "export const value = 1;\r\nexport const other = 2;\r\n",
   },
   head: {
@@ -32,10 +33,16 @@ const FIXTURE: FixtureSpec = {
     ".reviewer.yml": CONFIG_HEAD,
     "ignored.txt": "committed despite ignore\n",
     "notes.crlf.txt": "alpha\nbeta\n",
+    "notes.id.txt": "after $Id$\n",
     "src/app.ts": "export const value = 1;\r\nexport const other = 3;\r\n",
     "src/generated.ts": "export const generated = true;\n",
   },
 };
+
+// ADR 0047 D3: fixed bytes, paths, identity, and commit dates make these
+// commit SHAs OS-independent; a drift means the fixture contract changed.
+const EXPECTED_BASE_SHA = "2db07dc847479996a8aeaa76db93557bf0a228ce";
+const EXPECTED_HEAD_SHA = "7f3c023de2776380647ba87cf9f30ca90524d0ad";
 
 function specFile(spec: Readonly<Record<string, string>>, path: string): string {
   const value = spec[path];
@@ -51,10 +58,7 @@ async function writeSnapshot(root: string, files: Readonly<Record<string, string
   }
 }
 
-async function makeCase(
-  spec: FixtureSpec,
-  caseId = "fixture-case-001",
-): Promise<{ dir: string; cleanup: () => Promise<void> }> {
+async function makeCase(spec: FixtureSpec): Promise<{ dir: string; cleanup: () => Promise<void> }> {
   const dir = await mkdtemp(join(tmpdir(), "codebleach-eval-case-"));
   await writeSnapshot(join(dir, "base"), spec.base);
   await writeSnapshot(join(dir, "head"), spec.head);
@@ -145,12 +149,16 @@ async function canCreateSymlinks(): Promise<boolean> {
 }
 
 const SYMLINKS_SUPPORTED = await canCreateSymlinks();
+// FIFO creation needs a POSIX host; device nodes additionally need root, so a
+// FIFO exercises the same non-regular-file rejection branch.
+const FIFO_SUPPORTED = process.platform !== "win32";
 
 const GIT_TEST_TIMEOUT_MS = 30_000;
+const FIXTURE_CASE_ID = "fixture-case-001";
 
 async function evalTempRepos(): Promise<string[]> {
   const names = await readdir(tmpdir());
-  return names.filter((name) => /^codebleach-eval-[A-Za-z0-9]{6}$/.test(name));
+  return names.filter((name) => /^codebleach-eval-(?:support-)?[A-Za-z0-9]{6}$/.test(name));
 }
 
 describe("eval fixture materializer", () => {
@@ -159,8 +167,8 @@ describe("eval fixture materializer", () => {
     async () => {
       const fixture = await makeCase(FIXTURE);
       try {
-        const first = await materializeFixture("fixture-case-001", fixture.dir);
-        const second = await materializeFixture("fixture-case-001", fixture.dir);
+        const first = await materializeFixture(FIXTURE_CASE_ID, fixture.dir);
+        const second = await materializeFixture(FIXTURE_CASE_ID, fixture.dir);
         expect(first.ok).toBe(true);
         expect(second.ok).toBe(true);
         if (!first.ok || !second.ok) return;
@@ -189,13 +197,21 @@ describe("eval fixture materializer", () => {
           for (const path of [".gitattributes", ".gitignore", ".reviewer.yml", "ignored.txt"]) {
             expect(await readFile(join(first.value.dir, path), "utf8")).toBe(specFile(FIXTURE.head, path));
           }
-          // Blobs stay byte-exact; `eol=crlf` transforms only on checkout.
+          // Blobs stay byte-exact; `eol` and `ident` transform only on checkout.
           expect(await readFile(join(first.value.dir, "src/app.ts"), "utf8")).toBe(
             specFile(FIXTURE.head, "src/app.ts"),
           );
           expect(await readFile(join(first.value.dir, "notes.crlf.txt"), "utf8")).toBe(
             specFile(FIXTURE.head, "notes.crlf.txt").replaceAll("\n", "\r\n"),
           );
+          const identDisk = await readFile(join(first.value.dir, "notes.id.txt"), "utf8");
+          const identMatch = /^after \$Id: ([0-9a-f]{40}) \$\n$/.exec(identDisk);
+          expect(identMatch).not.toBeNull();
+          if (identMatch !== null) {
+            expect(identMatch[1]).toBe(
+              await gitSha(first.value.dir, ["rev-parse", `${first.value.headSha}:notes.id.txt`]),
+            );
+          }
 
           const config = await loadConfig(first.value.dir);
           expect(config.ok).toBe(true);
@@ -218,11 +234,32 @@ describe("eval fixture materializer", () => {
   );
 
   test(
+    "pins the same base and head SHAs on every OS",
+    async () => {
+      const fixture = await makeCase(FIXTURE);
+      try {
+        const result = await materializeFixture(FIXTURE_CASE_ID, fixture.dir);
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        try {
+          expect(result.value.baseSha).toBe(EXPECTED_BASE_SHA);
+          expect(result.value.headSha).toBe(EXPECTED_HEAD_SHA);
+        } finally {
+          await result.value.cleanup();
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    GIT_TEST_TIMEOUT_MS,
+  );
+
+  test(
     "matches an ordinary git checkout for config, attributes, ignore, and binary diff",
     async () => {
       const fixture = await makeCase(FIXTURE);
-      const materialized = await materializeFixture("fixture-case-001", fixture.dir);
-      const control = await makeControlRepo(FIXTURE, "fixture-case-001");
+      const materialized = await materializeFixture(FIXTURE_CASE_ID, fixture.dir);
+      const control = await makeControlRepo(FIXTURE, FIXTURE_CASE_ID);
       try {
         expect(materialized.ok).toBe(true);
         if (!materialized.ok) return;
@@ -239,9 +276,9 @@ describe("eval fixture materializer", () => {
           expect(materializedConfig.value.config.rules).toEqual(controlConfig.value.config.rules);
         }
 
-        expect(await isIgnored(materialized.value.dir, ".reviewer-cache/")).toBe(
-          await isIgnored(control.dir, ".reviewer-cache/"),
-        );
+        expect(await isIgnored(materialized.value.dir, ".reviewer-cache/")).toBe(true);
+        expect(await isIgnored(control.dir, ".reviewer-cache/")).toBe(true);
+        expect(await isIgnored(materialized.value.dir, "src/generated.ts")).toBe(false);
 
         const materializedDiff = await gitText(materialized.value.dir, [
           "diff",
@@ -273,7 +310,7 @@ describe("eval fixture materializer", () => {
     async () => {
       const fixture = await makeCase(FIXTURE);
       try {
-        const materialized = await materializeFixture("fixture-case-001", fixture.dir);
+        const materialized = await materializeFixture(FIXTURE_CASE_ID, fixture.dir);
         expect(materialized.ok).toBe(true);
         if (!materialized.ok) return;
         await materialized.value.cleanup();
@@ -293,7 +330,7 @@ describe("eval fixture materializer", () => {
         const before = new Set(await evalTempRepos());
         const controller = new AbortController();
         controller.abort();
-        const result = await materializeFixture("fixture-case-001", fixture.dir, { signal: controller.signal });
+        const result = await materializeFixture(FIXTURE_CASE_ID, fixture.dir, { signal: controller.signal });
         expect(result.ok).toBe(false);
         if (result.ok) return;
         expect(result.issues.map((entry) => entry.code)).toEqual(["fixture_git_failed"]);
@@ -373,6 +410,37 @@ describe("eval fixture validation", () => {
     } finally {
       await oversize.cleanup();
       await many.cleanup();
+    }
+  });
+
+  test("rejects a side that exceeds the byte budget", async () => {
+    const fileCount = Math.floor(FIXTURE_LIMITS.maxBytesPerSide / FIXTURE_LIMITS.maxBytesPerFile) + 1;
+    const chunk = "x".repeat(FIXTURE_LIMITS.maxBytesPerFile);
+    const fixture = await makeCase({
+      base: { "src/a.ts": "export const a = 1;\n" },
+      head: Object.fromEntries(Array.from({ length: fileCount }, (_, index) => [`src/big-${index}.ts`, chunk])),
+    });
+    try {
+      const result = await readCaseFixture(fixture.dir);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.issues.map((entry) => entry.code)).toContain("fixture_side_too_large");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test.skipIf(!FIFO_SUPPORTED)("rejects a FIFO entry", async () => {
+    const fixture = await makeCase({
+      base: { "src/a.ts": "export const a = 1;\n" },
+      head: { "src/a.ts": "export const a = 2;\n" },
+    });
+    try {
+      await runProcess({ cmd: ["mkfifo", join(fixture.dir, "head", "src", "pipe.ts")] });
+      const result = await readCaseFixture(fixture.dir);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.issues.map((entry) => entry.code)).toContain("fixture_entry_unsupported");
+    } finally {
+      await fixture.cleanup();
     }
   });
 
