@@ -1,0 +1,522 @@
+# ADR 0047 — Phase 8 evaluation, baseline, cache, and incremental-review contract
+
+Date: 2026-12-07
+
+Status: Accepted (contract and documentation only). P8-00 changes no runtime
+code, no `evals/` code, and no workflow. This ADR is normative for the
+contract points it pins in P8-01..P8-08; `implementation-phase8.md` remains
+normative for ticket order, corpus curation, and acceptance. It supersedes no
+earlier ADR and preserves every Phase 1–7 contract.
+
+## Context
+
+- Planning baseline is `main` at `ae2b9419abb1b57053039b3fd683711879548ae2`
+  (merge of PR #88, Phase 7 operational hardening).
+- Phase 7 is merged (PRs #81–#88). Its publisher, marker/reconciliation
+  model, freshness gates, and accepted-only boundary are unchanged. The
+  human-run disposable-PR smoke in `docs/disposable-pr-smoke.md` is still
+  outstanding and is not claimed by this ADR.
+- Phase 6 convention advisory is implemented but default-off. Its usefulness
+  gate has not passed. Phase 6 output must never enter Phase 8 primary
+  metrics.
+- No `evals/` tree, committed baseline, response cache, or evaluation
+  workflow exists yet.
+- P8-00 inspection confirmed that `completeJsonWithStats()` is the single
+  primary schema-valid completion boundary, `isAcceptedFinding()` is the
+  complete publish invariant, `run.json` v2 has no case identity, and the
+  Phase 6 advisory engine has its own uncached provider path.
+- `implementation-phase8.md` leaves several contract details open. This ADR
+  pins them before implementation so P8-01..P8-08 do not re-litigate them:
+  1. the precision surface and case set for the 0.80 gate;
+  2. duplicate-rate denominator;
+  3. median/p95 method;
+  4. cache root base and CLI opt-in compatibility;
+  5. raw-output schema identity for the cache key;
+  6. canonical corpus/config/scorer hashing;
+  7. case identity in a sidecar rather than `run.json`;
+  8. category aliasing and path normalization;
+  9. manifest, case, baseline, and report shapes;
+  10. tooling inclusion for `evals/`.
+
+## Decision
+
+### D1. Scope and authority
+
+1. Phase 8 measures the **primary review path only**: production prompt,
+   provider, review engine, normalization, deterministic validation, and
+   `run.json` v2. Evaluation never publishes.
+2. Phase 6 advisories are out of scope. Evaluation must not pass
+   `--convention-advisory`, must not merge advisory findings into primary
+   metrics, and must not cache advisory responses.
+3. P8-00 is contract-only. No `src/` behavior, artifact field, CLI flag,
+   `evals/` file, or workflow is added here.
+4. `implementation-phase8.md` §3 (invariants) and §13 (exclusions) remain
+   binding. This ADR adds precision, not new scope.
+
+### D2. Corpus, manifest, and case contract
+
+The corpus is offline committed data. Remote fetching and fixture execution
+are forbidden at validation and run time.
+
+`evals/manifest.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "suiteId": "primary-v1",
+  "cases": ["historical-null-check-001", "synthetic-race-003", "clean-rename-007"]
+}
+```
+
+- `cases` is the authoritative, lexicographically sorted list of case IDs.
+  Entries are unique, every `cases/<id>/case.json` exists, and no unlisted
+  case directory exists.
+- ID format is `^[a-z0-9][a-z0-9-]{2,63}$` and equals the directory name.
+- `suiteId` is `primary-v1` for the first suite and is the baseline identity
+  tie-breaker.
+
+`evals/cases/<id>/case.json` (schema version 1):
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "historical-null-check-001",
+  "kind": "historical-bug",
+  "language": "typescript",
+  "fixture": { "baseDir": "base", "headDir": "head" },
+  "provenance": {
+    "kind": "historical",
+    "repository": "owner/repo",
+    "repositoryUrl": "https://github.com/owner/repo",
+    "sourcePrUrl": "https://github.com/owner/repo/pull/123",
+    "sourceFixCommit": "<40-hex-lowercase>",
+    "license": "<SPDX-id>",
+    "reconstruction": "reverse-fix",
+    "attribution": "<short source attribution>"
+  },
+  "expected": [
+    { "file": "src/example.ts", "line": 42, "lineTolerance": 2, "category": "bug" }
+  ],
+  "goldReview": { "status": "adjudicated", "reviewCount": 2 }
+}
+```
+
+Rules:
+
+- `kind` is `historical-bug | synthetic-bug | clean`.
+- `language` is `typescript | tsx | javascript`; at least one changed file in
+  the fixture diff must map to it. No new language adapter is added.
+- `fixture.baseDir` and `fixture.headDir` are exactly `base` and `head`. Both
+  directories exist and are non-empty after validation.
+- Provenance is a discriminated union:
+  - `historical`: requires the fields above. `repositoryUrl` and
+    `sourcePrUrl` must resolve to the same `repository`; `sourceFixCommit` is
+    exactly 40 lowercase hex characters and must not be a placeholder
+    (all-zero or repeated single character); `license` is an SPDX identifier;
+    `attribution` is bounded to 500 characters.
+  - `authored` (synthetic and clean cases): `{ "kind": "authored",
+    "license": "<SPDX-id>", "note": "<bounded>" }`.
+- `expected` is `[]` if and only if `kind === "clean"`. Every bug-kind case
+  has at least one expected entry.
+- `expected[].file` is a repository-relative POSIX path with no leading
+  slash, backslash, empty segment, or `..`; it exists in the head snapshot.
+  `line` is an integer in `1..headFileLineCount`. `lineTolerance` is an
+  integer in `0..10`. `category` is one of the primary categories
+  (`bug | null-handling | security | concurrency | error-handling |
+  breaking-change | resource-leak | performance | api-usage`); `convention`
+  is rejected as an expected category.
+- No two expected entries may share file + category with overlapping
+  tolerance windows, because one prediction could then satisfy two gold
+  defects.
+- `goldReview.status` is `pending | adjudicated`. `reviewCount` is an integer
+  `>= 0`; `adjudicated` requires `reviewCount >= 2`. Adjudication is an owner
+  attestation that two independent reviews happened and disagreements were
+  resolved; the harness cannot verify independence mechanically and must not
+  pretend otherwise.
+- `validate` fails on any structural error: schema violations, missing or
+  extra case directories, duplicate IDs, bad SHAs/URLs, invalid expected
+  files/lines/categories, unsafe fixtures, and duplicate expected windows.
+- Suite readiness is reported separately as `suiteReady` with explicit codes
+  (`suite_floor_unmet`, `gold_pending`, `category_coverage_low`). A green
+  `validate` means the corpus is structurally valid, not empirically
+  accepted. Suite floor for `primary-v1`: 30 cases total, 10
+  `historical-bug`, 10 `synthetic-bug`, 10 `clean`, at least 5 distinct
+  historical repositories, and at least 2 distinct expected categories.
+  Category diversity is reported as a histogram; the validator must not
+  distort labels to satisfy it. `suiteReady: false` blocks full `live`
+  eligibility and every baseline gate/update.
+
+### D3. Fixture safety and deterministic materialization
+
+Case directories are untrusted data even though they are committed.
+
+- Only regular files are allowed. Symlinks, submodules/gitlinks, device
+  files, sockets, FIFOs, `.git` entries, absolute paths, empty segments, `..`
+  segments, and case-insensitive path collisions are rejected.
+- Files must be valid UTF-8 text without NUL bytes; binaries are rejected.
+- Initial bounds: 200 files and 10 MiB per side, 1 MiB per file, path length
+  at most 240 characters. Values are named constants with tests; raising them
+  is a corpus-contract change.
+- Materialization uses one temporary Git repository per case:
+  1. `git init` in a fresh OS temp directory.
+  2. Pin `core.autocrlf=false`, `core.eol=lf`, `commit.gpgsign=false`, a
+     deterministic author/committer, fixed author and committer timestamps,
+     fixed messages, and `--no-verify` on commits. Identity is
+     `CodeBleach Eval <eval@codebleach.invalid>`; timestamps are
+     `2000-01-01T00:00:00+0000` (base) and `2000-01-02T00:00:00+0000`
+     (head); messages are `eval base <id>` and `eval head <id>`.
+  3. Commit the full `base/` snapshot, then replace the working tree with the
+     full `head/` snapshot (removing base-only files) and commit it.
+  4. Record `git rev-parse` SHAs. The runner records actual SHAs; byte-stable
+     SHAs across OSes are the goal and must be tested on Windows.
+- All Git calls are argv arrays through the existing bounded subprocess
+  helper. Fixture code, package scripts, lifecycle hooks, tests, builds, and
+  binaries are never executed. Network/remote Git operations are forbidden.
+- The fixture content hash is
+  `sha256(canonicalJson({ base: [{path, bytes, sha256}, ...], head: [...] }))`
+  with entries sorted by path. It covers every file byte on both sides.
+- Temp repositories are removed in `finally`, including timeout, abort, and
+  assertion failure paths.
+
+### D4. Canonical hashing and identity
+
+All identities use canonical JSON: recursively sorted object keys,
+array order preserved, no insignificant whitespace, UTF-8 bytes, finite
+numbers only, and `sha256` lowercase hex.
+
+- `caseHash = sha256(canonicalJson(caseJson))`.
+- `fixtureHash` is defined in D3.
+- `corpusHash = sha256(canonicalJson({ schemaVersion, suiteId,
+  cases: [{id, caseHash, fixtureHash}] }))` with cases sorted by ID.
+- `configHash = sha256(canonicalJson(resolvedConfig))` (defaults included, no
+  secrets exist in config).
+- Versioned constants: report schema `1`, baseline schema `1`, cache key `1`,
+  cache format `1`, scorer `1`, raw-output schema `1` (added at the
+  `RawReviewOutputSchema` boundary in P8-06).
+- Baseline identity is the tuple `{corpusHash, sortedCaseIds, provider,
+  model, promptVersion, promptHash, configHash, rawOutputSchemaVersion,
+  scorerVersion}`. The CodeBleach commit SHA is recorded provenance but is
+  not itself an identity gate; a commit change with identical identity may be
+  compared directly. Any identity mismatch is `materially_changed`, never an
+  apples-to-apples pass.
+- Any change to a scorer formula, matching rule, denominator, or percentile
+  method increments the scorer version; any change to hash canonicalization
+  increments the corpus/format version. Either requires a reviewed baseline
+  decision.
+
+### D5. Runner boundaries and modes
+
+`evals/run.ts` exposes three modes:
+
+- `validate`: filesystem-only manifest/case/fixture validation and suite
+  readiness. No provider import, network, secrets, or fixture execution.
+- `test-fixtures`: deterministic fixture-builder, scorer, and fake-provider
+  tests. No secrets or network.
+- `live`: full or subset evaluation through the production primary path.
+  Requires `OPENCODE_API_KEY` and exact
+  `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`. Always `--dry-run`; the
+  publisher must not be constructed or called.
+
+Live execution:
+
+- Spawn the production CLI as a child process with argv only:
+  `bun run src/cli/index.ts review --base <sha> --head <sha> --repo <temp>
+  --out <case-dir> --dry-run`. Never pass `--convention-advisory`,
+  `--no-llm`, or a publishing mode.
+- Build the child environment from an allowlist: `PATH`, `PATHEXT`,
+  `SystemRoot`, `WINDIR`, `ComSpec`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`,
+  `TMPDIR`, `LANG`, `LC_ALL`, `OPENCODE_API_KEY`, and
+  `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING`. `GITHUB_TOKEN`,
+  `GITHUB_REPOSITORY`, `CODEBLEACH_PR_NUMBER`, `CODEBLEACH_BASE_SHA`, and
+  `CODEBLEACH_HEAD_SHA` are never inherited.
+- Cases run sequentially in manifest order. Production per-run concurrency
+  still applies inside each case. No unbounded cross-case fan-out. A full
+  run requires `suiteReady: true`; otherwise it is `ineligible`. Diagnostic
+  subsets may run on a structurally valid corpus but remain partial.
+- Per-case timeout `20 min`; run-level budget `330 min`; these are named,
+  tested constants. A timeout, cancellation, missing/invalid artifact,
+  failed unit, or non-null `publishResult` marks the case incomplete with a
+  stable failure code. Incomplete cases are reported, never omitted.
+- A case is complete only when `run.json` is readable as schema v2 with
+  `status: "completed"`, `reviewStatus: "complete"`, `reviewUnitsFailed: 0`,
+  non-null `diff` and `validationSummary`, no `error`, and
+  `publishResult: null`. CLI exit 0 alone is insufficient.
+- Subsets use either repeatable `--case <id>` or `--max-cases <n>`
+  (manifest prefix). The two are mutually exclusive; both set
+  `partialCorpus: true` and are permanently ineligible for baseline
+  comparison or update.
+- Output layout: `evals/reports/<run-id>/cases/<case-id>/run.json` plus
+  `case-result.json`, and top-level `report.json` / `report.md`.
+  `evals/reports/` is Git-ignored. Per-case `run.json` is sensitive and stays
+  local; only the aggregate report may be uploaded or shared.
+- `case-result.json` carries case ID, case/fixture hashes, actual base/head
+  SHAs, duration, completion/failure code, model/provider/prompt/config
+  identity, unit counts, usage, and cache counters. It must not duplicate raw
+  findings, source, or prompts.
+- Cancellation stops scheduling, aborts the in-flight child, cleans temp
+  fixtures, and writes a report that accounts for every case attempted and
+  marks every remaining case not-run; the run stays ineligible.
+
+### D6. Scoring and metrics
+
+`evals/score.ts` is pure: no filesystem, provider, clock, or random source.
+It consumes already-recorded artifacts, case metadata, and durations.
+
+Two populations, never combined:
+
+1. **Raw**: `run.json.findings`.
+2. **Accepted**: `run.json.validated` entries that pass `isAcceptedFinding`
+   after runtime shape checks. Status alone is not enough.
+
+Per-case matching uses one-to-one maximum-cardinality bipartite matching
+between predictions and expected defects:
+
+- Paths are repository-relative POSIX paths compared exactly; no case
+  folding on any OS. Fixtures reject case-only collisions.
+- Categories compare exactly. No alias table exists in v1; a future alias
+  table must be reviewed, versioned, and documented.
+- Raw predictions use `finding.file` and `finding.line`. Accepted
+  predictions use `derivedTarget.file` and `derivedTarget.line`; the original
+  model location remains a diagnostic dimension.
+- A prediction matches when path and category are equal and the line is
+  within `lineTolerance`. Among maximum-cardinality matchings, minimize total
+  absolute line distance, then choose the lexicographically smallest sequence
+  of matched prediction indices in expected-defect order.
+- Classification: matched = TP; unmatched prediction inside an
+  already-matched expected defect's file/category/tolerance window =
+  duplicate FP (counted in FP and in duplicates); other unmatched = FP;
+  unmatched expected = FN.
+
+Metrics per population:
+
+- TP, FP, FN; precision `TP/(TP+FP)`; recall `TP/(TP+FN)`; F1. Any
+  undefined denominator yields `null`; never `0`. F1 is `null` when
+  precision or recall is `null` or their sum is zero.
+- Duplicate count and duplicate rate, where the rate denominator is
+  `TP + FP` (all positive predictions) and is `null` when that denominator is
+  zero.
+- Per-category TP/FP/FN/precision/recall and a predicted-category vs
+  expected-category confusion matrix including an `unmatched` bucket.
+- Per-case false-positive counts.
+
+Gates and headline figures use bug-kind cases (`historical-bug` +
+`synthetic-bug`). Overall figures including clean controls are reported
+separately and never replace the bug-case figures. Clean controls report:
+case count, cases with at least one raw finding, percentage of such cases,
+total raw findings, and accepted findings. Target: zero raw findings on every
+adjudicated clean case.
+
+Usage and latency:
+
+- Units submitted/reviewed/failed; provider requests, retries, repair
+  requests, and cap escalations are sums.
+- Stage-level diff/context/review/validation durations from `run.json.stages`
+  are preserved per case and aggregated as supporting latency dimensions;
+  they never replace wall-clock latency.
+- Token totals are summed only from cases that report them and are `null`
+  when no case does. Report known-case counts and coverage.
+- Cost subtotal sums known provider-reported costs (`null` if none). A total
+  cost is `null` unless every case with at least one provider request
+  reports a known cost; zero-request cases do not break completeness.
+- Latency uses a monotonic clock per case. Percentiles are nearest-rank on
+  sorted non-null values: p50 rank `ceil(0.50 * n)`, p95 rank
+  `ceil(0.95 * n)`, 1-based, `null` on empty. This is intentionally not the
+  Phase 6 helper's zero-on-empty `floor(rank * n)` behavior.
+- Cache hits, misses, and actual provider requests are a separate dimension
+  once the cache exists; a hit never adds historical tokens/cost to current
+  spend.
+
+Report:
+
+- Versioned JSON (`reportSchemaVersion: 1`) plus a Markdown summary. JSON is
+  canonical (sorted keys) with `\n` line endings; the Markdown summary is
+  generated from the same object.
+- Re-scoring identical inputs is byte-identical except `generatedAt`.
+- Fields: run ID, timestamps, corpus hash and sorted case IDs, CodeBleach
+  commit SHA, identity tuple, full/partial marker, case counts, raw/accepted
+  metrics, clean metrics, usage/cost/latency coverage, cache metrics,
+  baseline comparison, and stable failure codes.
+- Allowlist projection only. No source text, prompt text, evidence quotes,
+  raw provider payloads, headers, secrets, file paths, or unbounded error
+  messages.
+
+### D7. Baseline format, comparison, and gates
+
+`evals/baselines/primary-v1.json` uses schema version 1 and
+`status: "pending" | "approved"`.
+
+- A pending stub contains only `schemaVersion`, `suiteId`, `status`, and a
+  reason; it contains **no metric values**. A missing file is also
+  `baseline_missing`. Neither ever passes.
+- An approved baseline requires: full corpus, every case complete, every case
+  `adjudicated`, corpus hash and sorted IDs, identity tuple plus the relevant
+  non-secret resolved config values, raw and accepted confusion metrics, clean
+  metrics, usage/cost/latency with honest nulls, full-run completion, approval
+  status, and review notes. It is never synthesized from scripted responses.
+- Comparison requires an approved baseline, a full (not partial) candidate
+  run, identical corpus hash and case ID sets, and identical identity tuple.
+  Corpus/identity drift yields `materially_changed`; partial or incomplete
+  runs yield `ineligible`. Neither is a pass.
+- Gate order:
+  1. Coverage: every corpus case complete, else `ineligible`.
+  2. Clean controls: zero raw findings on every clean case.
+  3. Bug precision floor: accepted precision on bug cases must be at least
+     `0.80`. A `null` precision fails rather than passes. "Seeded-bug" is read
+     as every gold-bearing bug case (historical reconstructions plus
+     synthetic); restricting the gate to synthetic-only would let a
+     regression hide in half the bug corpus. Raw precision is reported
+     separately and never substituted.
+  4. No regression: candidate accepted bug precision must be greater than or
+     equal to the baseline's, compared as exact fractions by
+     cross-multiplication (`TPc * (TPb + FPb) >= TPb * (TPc + FPc)`), not
+     floating point. A null candidate or baseline precision fails here; it is
+     never coerced to zero and compared as a pass.
+  5. Raw precision, recall, duplicate rate, tokens, cost, and latency are
+     reported as supporting deltas and cannot disguise a precision
+     regression.
+- All gates pass → `pass`; otherwise the comparison fails. The compare/gate
+  command exits 0 only for `pass`.
+- Thresholds are fixed by this ADR. Adding or changing a threshold requires an
+  owner-reviewed ADR amendment with evidence; never invent a threshold to get
+  a green gate.
+- A prompt/config PR must attach a full candidate report or document why a
+  live run was not performed. A manual report is evidence, never a baseline
+  update by itself.
+- Baseline update mode is explicit (`--update-baseline` or equivalent),
+  refuses subsets, incomplete cases, pending gold review, or missing metrics,
+  writes atomically, and may run only locally. It never commits, pushes,
+  opens a PR, or runs in CI. The owner reviews and commits the result.
+
+### D8. Cache boundary, key, bounds, and incremental reuse
+
+- Cache seam is the schema-valid JSON completion boundary
+  (`completeJsonWithStats` or a sibling helper), never HTTP transport and
+  never the Phase 6 advisory path. Only a response that parsed and passed
+  `RawReviewOutputSchema` — including a successful repair under the original
+  logical request — may be persisted. Refusals, incomplete output, provider
+  errors, aborts, and invalid-after-repair results are never cached.
+- Cache key version 1 is
+  `sha256(canonicalJson({keyVersion, provider, model, systemSha256,
+  userSha256, maxTokens, temperature, promptVersion, promptHash,
+  rawOutputSchemaVersion, jsonSchemaSha256}))`. Optional fields serialize as
+  `null`, never omitted. `jsonSchemaSha256` hashes the serialized request
+  schema, not the Zod object. Timeout, abort signal, run/session ID, PR
+  metadata, and base/head SHAs are excluded.
+- Entry schema version 1 stores only: key, provider, model, created/expiry
+  timestamps, the schema-valid `RawReviewOutput`, and optional original usage
+  for labeled savings diagnostics. It never stores prompts, source,
+  `LlmResponse.raw`, auth data, session IDs, failed output, or validation
+  results.
+- Cache root is `<process.cwd()>/.reviewer-cache/primary-v1/<repoScope>/`,
+  resolved once, where `repoScope = sha256(canonical absolute resolved repo
+  root)` namespaces entries per reviewed repository. The root is derived from
+  the process working directory, never from `--repo`: a run whose cwd is the
+  reviewed repository root writes to that repository's Git-ignored
+  `.reviewer-cache/`, while a fixture run launched from elsewhere never writes
+  into the temp fixture tree. Entries are not shared across repositories or PR
+  numbers.
+- Clear procedure is documented (safe deletion of the cache root, or a clear
+  command) and no cache data is ever committed. Restrictive permissions
+  (`0600` where supported) and their Windows no-op behavior are documented in
+  P8-06.
+- Bounds: 512 entries, 25 MiB total, 30-day TTL, 2 MiB per entry. Expired or
+  oversized writes are skipped; over-cap writes evict expired entries first,
+  then oldest `createdAt` with filename as the deterministic tie-break.
+- Writes are atomic temp-file + rename in the same directory, mode `0600`
+  where supported, with path containment against the cache root. Reads accept
+  only a 64-hex filename, re-parse strictly, re-validate `raw` through
+  `RawReviewOutputSchema`, reject entries larger than 2 MiB, and treat
+  corruption, truncation, unknown versions, expiry, and path escapes as safe
+  misses with best-effort deletion.
+- Per-process same-key in-flight calls share one promise. Cross-process races
+  rely on atomic rename and safe miss; no lock service.
+- `providerRequestsSaved` counts avoided logical provider calls (one per
+  hit), not retries that a miss might have incurred.
+- Opt-in is explicit (`--cache`), default off. Initially it requires
+  `--dry-run`; `--no-llm`, `--demo`, and non-dry-run combinations are
+  rejected as `CONFIG_INVALID` before provider work. It is never enabled by
+  default in `review.yml` or `eval.yml`, and no `actions/cache` is added.
+- A hit skips only the provider call. Current-run normalization (new finding
+  IDs, fingerprints, head SHA, unit ID), deterministic validation, dedupe,
+  attribution, freshness, and publication gates always re-run. A new head SHA
+  may reuse an identical raw completion but never a prior finding or
+  validation decision.
+- Incremental review is exact-request reuse. Every run rebuilds the diff,
+  context, units, and prompts from current base/head SHAs. File-level,
+  path-only, or prior-publication reuse is forbidden.
+- Cache counters are additive: an optional top-level `cache` artifact block
+  `{logicalUnits, hits, misses, providerRequests, providerRequestsSaved,
+  entries?, bytes?, evictions?}`. `RUN_ARTIFACT_SCHEMA_VERSION` stays 2;
+  older v2 artifacts remain readable. If P8-06 cannot add this additively, it
+  must define a new artifact schema version and migration instead.
+- Raw-output schema identity is a new explicit constant
+  (`RAW_REVIEW_OUTPUT_SCHEMA_VERSION = 1`) adjacent to
+  `RawReviewOutputSchema`; it changes when the schema changes semantically.
+
+### D9. CI and manual live workflow safety
+
+- `ci.yml` stays deterministic, offline, and secret-free. Eval static checks
+  are added only after proving they touch no provider, GitHub, network, or
+  fixture execution. `evals/` participates in typecheck, lint, and format
+  (tsconfig, Biome, and scripts) from P8-01 so eval code cannot ship
+  unchecked.
+- `.github/workflows/eval.yml` is `workflow_dispatch` only with a job guard
+  `github.ref == 'refs/heads/main'` before checkout, `permissions:
+  contents: read`, the exact consent variable plus `OPENCODE_API_KEY`
+  checked before checkout/install/provider work, no `GITHUB_TOKEN` for
+  publishing, and no publisher. The workflow documents that repository
+  consent does not replace the separate OpenCode workspace training-data
+  toggle.
+- Every third-party action is pinned to a full commit SHA. Reuse the verified
+  in-tree pins from `review.yml` (checkout, setup-bun, upload-artifact); do
+  not invent new pins.
+- The job runs the full corpus, fails on incomplete cases or failed gates,
+  has a bounded duration, and uploads only `report.json` and `report.md`.
+  It never commits a baseline or triggers on `push`/`pull_request`.
+
+### D10. Pending items and status honesty
+
+Recorded as of P8-00:
+
+- Main baseline: `ae2b9419abb1b57053039b3fd683711879548ae2` (PR #88).
+- Phase 7: merged through PR #88. The disposable-PR live smoke remains
+  outstanding; P8-00 does not claim it passed.
+- Phase 6: advisory default-off; usefulness evaluation not passed.
+- P8-01 corpus and independent gold review: **pending human data work**.
+  Engineering scaffolding does not satisfy it.
+- P8-04 real baseline: **pending** a full live run and owner review. A
+  pending stub is allowed; fabricated metrics are not.
+- P8-05 live evaluation: **pending** owner dispatch with consent and key.
+- P8-08 empirical quality acceptance: **PENDING**. Green CI, a scripted
+  smoke, or a partial corpus is not empirical acceptance.
+
+### D11. Exclusions
+
+No Phase 6 advisory enablement or publication; no multi-agent or multi-pass
+review; no new provider/model/fallback/selector; no semantic LLM validation;
+no new language; no fixture execution; no auto-fix, push, or PR-chat
+surface; no embeddings/vector index/cross-repo learning; no reuse of prior
+`ValidatedFinding` or publication state; no shared Actions cache in the first
+cache implementation; no Phase 7 contract changes beyond narrow,
+separately-tested compatibility fixes.
+
+## Consequences
+
+- P8-01..P8-08 implement against these pinned shapes and bounds; tickets may
+  add internal fields but may not silently change a contract pinned here.
+- P8-00 adds no runtime behavior, artifact field, CLI flag, cache file, or
+  workflow. Phase 1–7 output remains byte-identical.
+- The evaluator is offline and deterministic; live quality remains
+  owner-gated and explicitly pending until a reviewed full run exists.
+- Cache reuse is conservative: it saves provider calls but never skips
+  current-run normalization, validation, or publication gates.
+- Known limitations: local-only cache, no Actions cache, one fixed
+  provider/model, TS/TSX/JS corpus only, and quality claims limited to the
+  pinned corpus and identity tuple.
+
+## Acceptance gate
+
+- ADR and `systemdesign.md` agree with `implementation-phase8.md`.
+- No runtime or workflow behavior changes in P8-00.
+- Main baseline, Phase 7 status, and every pending acceptance item are
+  recorded without claiming an unrun live evaluation.
