@@ -536,7 +536,7 @@ As-built by Phase 7 (workflow `.github/workflows/review.yml`, ADR 0045):
 - **Errors:** `ReviewerError{ code, retryable, cause }`. `Result<T,E>` for expected failures at module boundaries (config load, parse); throw for bugs. Exit codes: `0` ok, `1` runtime failure, `2` config/usage error.
 - **Logging:** JSON lines to stderr, levels `debug|info|warn|error`, one CLI-minted `runId` shared by every line and the run artifact, redaction built in. Human-readable results go to stdout.
 - **Reliability:** per-call timeout + abort, bounded retries (exp backoff + jitter) only on retryable errors, overall review-stage deadline (`review_timeout_ms`) with caller-cancel propagation, partial-failure tolerant (a failed unit ≠ failed run), head-SHA recheck before publish.
-- **Cost:** skip irrelevant files, token budgets, one request per ReviewUnit with no batching, cache LLM responses by `hash(prompt+model)` in `.reviewer-cache/` (dev/eval only at first), incremental re-review on `synchronize` = only changed files since last reviewed SHA (Phase 8).
+- **Cost:** skip irrelevant files, token budgets, one request per ReviewUnit with no batching. Phase 8 (ADR 0047) adds an opt-in, local-only response cache keyed by exact canonical request identity (provider/model, exact system+user prompt bytes, output cap/temperature, prompt version/hash, raw-output schema version) in `.reviewer-cache/primary-v1/`, namespaced per resolved repo root and PR number (local runs use a separate `local` scope); entries can contain evidence quotes and are sensitive at rest; default off, dry-run only initially, TTL/entry/byte bounded, verified ignored at cache open before any read or write, and never enabled in Actions cache. A hit skips only the provider call: every run re-normalizes against the current head/unit, re-runs deterministic validation and Phase 7 gates, and rebuilds diff/context/prompts. Incremental review is exact-request reuse, never file-level or stale-finding reuse.
 
 ---
 
@@ -560,10 +560,10 @@ src/
   types/               diff.ts context.ts finding.ts review.ts validation.ts provider.ts index.ts
   utils/               tokens.ts, redact.ts, spawn.ts, glob.ts
 tests/{unit,integration,fixtures}/
-evals/                 cases/, run.ts   (Phase 8)
+evals/                 manifest.json, cases/, baselines/, reports/ (ignored), run.ts, score.ts, fixture-repo.ts, types.ts   (Phase 8)
 ```
 
-**Dependency rules:** `types` imports nothing. Engines import `types` + `providers/types` + `utils` only. Only `core/pipeline` and `cli` wire engines together. `github/` is the only place that imports Octokit. No circular imports.
+**Dependency rules:** `types` imports nothing. Engines import `types` + `providers/types` + `utils` only. Only `core/pipeline` and `cli` wire engines together. `github/` is the only place that imports Octokit. No circular imports. Phase 8 `evals/` code is included in `tsconfig.json`, Biome lint/format, and the `lint`/`format`/`format:check` scripts from P8-01 so it cannot ship type-broken or unformatted.
 
 ---
 
@@ -571,7 +571,10 @@ evals/                 cases/, run.ts   (Phase 8)
 
 - **Unit:** diff parsing (fixtures incl. rename/binary/deleted/no-newline), position mapping, symbol mapping, config, finding schema, dedupe, fingerprinting, redaction.
 - **Integration:** pipeline with `FakeProvider` + fixture repos (git repos built in tmp dirs); Octokit with recorded/mocked responses; deterministic offline seeded-bug smoke plus an opt-in live seeded-bug smoke (`tests/live/review-live-smoke.test.ts`, `CODEBLEACH_LIVE_SMOKE=1`, manual-only, Not-ZDR per ADR 0023).
-- **Eval (Phase 8):** `evals/cases/*` = `{repo fixture, base, head, expected: [{file, line±n, category}] | []}`. Mix real historical bug-fix PRs (reverse them to reintroduce bugs), synthetic seeded bugs, and **clean PRs** (must yield zero findings). Metrics: precision, recall, false-positive rate, duplicate rate, tokens/cost/latency per PR. Gate: prompt/config changes must not drop precision; commit eval baselines and compare in CI (manually triggered, since it costs money). Prioritize precision.
+- **Eval corpus (Phase 8, ADR 0047):** offline fixtures at `evals/cases/<id>/` (`case.json` + `base/` and `head/` snapshots) indexed by `evals/manifest.json`. The `primary-v1` corpus contract is 30 adjudicated cases (10 historical across ≥5 distinct public repositories, 10 synthetic, 10 clean controls with `expected: []`); corpus curation is pending. Fixtures are untrusted data: strict path/type/size validation, deterministic temp Git materialization, argv-only Git, and no fixture code/tests/builds/network execution. Subsets are marked partial and are permanently ineligible for baseline comparison.
+- **Eval runner (Phase 8):** `evals/run.ts` modes `validate` (static integrity, no provider/network), `test-fixtures` (deterministic offline fixture/scorer/fake-provider tests), and `live` (production CLI/prompt/validator, `--dry-run` only, no publisher or GitHub token, no convention advisory). Each case records its own sidecar metadata; core `run.json` stays schema v2 and never gains eval-only fields.
+- **Eval metrics (Phase 8):** raw (`run.json.findings`) and accepted (`isAcceptedFinding` over `validated`) populations reported separately. Deterministic one-to-one maximum-cardinality matching on exact normalized path + category + line tolerance; duplicate FPs, clean-control findings, per-category confusion, tokens/cost/latency (nearest-rank p50/p95, null when unknown) are reported. Aggregate-only versioned report; no source, prompts, evidence, or secrets.
+- **Eval gates (Phase 8):** full corpus only — accepted precision ≥0.80 on bug cases, zero raw findings on every clean case, no accepted-precision regression against an approved baseline on identical corpus/identity, and complete case coverage. A pending/missing baseline or a partial/materially-changed run never passes. Baselines are owner-reviewed data, never fabricated or auto-committed. Live evaluation is manual-only (`workflow_dispatch` on `main`, exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true` + `OPENCODE_API_KEY`, read-only, aggregate artifact only). Phase 6's 30-PR usefulness sweep remains a separate gate; its corpus and labels are not Phase 8 gold.
 
 ---
 
@@ -585,7 +588,7 @@ evals/                 cases/, run.ts   (Phase 8)
 | 4 | Context | On-demand per PR (git grep + AST) | Full repo index | No state to invalidate; repos are small | Yes |
 | 5 | Rules | Explicit authoritative; inferred advisory | Inferred-only | Inferred is noisy | Explicit yes, inferred later |
 | 6 | Validation | Deterministic gates only (no LLM check in v1) | LLM-only | Cheap, objective checks catch most hallucinations | Yes (deterministic-only v1; semantic LLM deferred, ADRs 0028/0030) |
-| 7 | Caching | GitHub Actions cache for inferred/index data; local dir for dev | None | Runner is ephemeral | Later |
+| 7 | Caching | Opt-in local exact-request response cache (Phase 8, ADR 0047); GitHub Actions cache deferred | None; inferred/index cache | Runner is ephemeral; local-first avoids sharing code-derived data | Local yes (default off); Actions later |
 | 8 | OpenCode | `LlmProvider` interface; surface chosen by spike | Hardcode one SDK | API shape unverified; avoid lock-in | Interface yes, impl Phase 4 |
 | 9 | Multi-language | `LanguageAdapter` + wasm grammar per language | Regex fallback | Add TS first, then Python/Go | TS only |
 | 10 | Comment positions | Local diff → `commentableLines`; use `line/side/commit_id` | REST `patch` parsing; legacy `position` only | Reliable on big diffs; matches current API | Yes |
@@ -603,7 +606,7 @@ evals/                 cases/, run.ts   (Phase 8)
 | 5 Validation | Deterministic checks, same-run dedupe (done, deterministic-only v1, ADRs 0028–0038; no LLM check) | Hallucinated file/line/evidence rejected in tests |
 | 6 Repo awareness | Rules → prompt, path overrides, inferred conventions (P6-00..P6-05 implemented behind `--convention-advisory`, default off — ADRs 0039–0044, plan `implementation-phase6.md` §§4–13 + §22 record) | Explicit rules affect prompts; inferred advisory-only via separate pass (isolated §10.2 policy, §12 merge order + §§10–12 shared-core entry per ADR 0043, §11 verified-head-interval conflict, §4.2 handoff envelope; transient-only diagnostics, run-scoped shared limiter, no cache; closure: bounded sampler windows, default-off publish boundary, gate/metrics integrity in §22), never overrides; Phase 6 closure pending the live §16.5 eval gate (not passed yet) |
 | 7 GitHub | Octokit publisher, workflow, dedupe markers, SHA recheck (done P7-00–P7-06: per-comment `createReviewComment` POSTs, marker lifecycle + collision fail-closed, 10/10 budgets, reply-safe reconciliation on the zero-inconclusive gate, required `runFailures`, fork/Dependabot skips, job summary + annotations; disposable-PR smoke procedure in `docs/disposable-pr-smoke.md`) | Real PR gets correct inline comments, no dupes on re-push |
-| 8 Eval/optimize | Eval harness, baselines, caching, incremental review (not started) | Precision/cost tracked per change |
+| 8 Eval/optimize | Eval harness, baselines, caching, incremental review (P8-00 contract locked, ADR 0047; harness/corpus/cache pending) | Engineering: pinned adjudicated corpus, deterministic scorer, approved baseline gate, dispatch-only live workflow, exact-request cache tests. Empirical: reviewed full live run with accepted precision ≥0.8 on bug cases, zero raw findings on clean controls, no accepted-precision regression |
 
 ---
 
@@ -617,4 +620,4 @@ Vector search/embeddings · multi-agent · auto-fix commits · PR chat/`@reviewe
 
 ## 16. MVP complete when
 
-On a real PR in your own repo: Action runs on open/push, posts ≤10 inline comments on correct lines with evidence, no duplicates on re-push, ignores generated/binary files, respects `.reviewer.yml`, fails open, produces a debug artifact, and the eval set shows precision you accept (target ≥ 0.8 on seeded cases, zero findings on clean PRs).
+On a real PR in your own repo: Action runs on open/push, posts ≤10 inline comments on correct lines with evidence, no duplicates on re-push, ignores generated/binary files, respects `.reviewer.yml`, fails open, produces a debug artifact, and the eval set shows precision you accept (target ≥0.8 accepted precision on bug cases, zero raw findings on clean controls; empirical acceptance stays pending until the reviewed full live run defined in ADR 0047).
