@@ -141,9 +141,13 @@ Rules:
   `validate` means the corpus is structurally valid, not empirically
   accepted. Suite floor for `primary-v1`: 30 cases total, 10
   `historical-bug`, 10 `synthetic-bug`, 10 `clean`, at least 5 distinct
-  historical repositories, and at least 2 distinct expected categories.
-  Category diversity is reported as a histogram; the validator must not
-  distort labels to satisfy it. `suiteReady: false` blocks full `live`
+  historical repositories, and at least 2 distinct expected categories
+  where the curated source examples support them. Category diversity is
+  reported as a histogram; labels are never distorted and legitimate cases
+  are never rejected to satisfy it. A source corpus that genuinely cannot
+  support a second category records that limitation in the baseline notes;
+  `category_coverage_low` is then advisory rather than blocking. Otherwise
+  a shortfall blocks readiness. `suiteReady: false` blocks full `live`
   eligibility and every baseline gate/update.
 
 ### D3. Fixture safety and deterministic materialization
@@ -157,18 +161,32 @@ Case directories are untrusted data even though they are committed.
 - Initial bounds: 200 files and 10 MiB per side, 1 MiB per file, path length
   at most 240 characters. Values are named constants with tests; raising them
   is a corpus-contract change.
-- Materialization uses one temporary Git repository per case:
-  1. `git init` in a fresh OS temp directory.
-  2. Pin `core.autocrlf=false`, `core.eol=lf`, `commit.gpgsign=false`, a
-     deterministic author/committer, fixed author and committer timestamps,
-     fixed messages, and `--no-verify` on commits. Identity is
+- Materialization uses one temporary Git repository per case and Git
+  plumbing, never worktree staging:
+  1. `git init` in a fresh OS temp directory. Scrub inherited `GIT_DIR`,
+     `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`, and `GIT_ATTR_*`
+     variables, and point `core.excludesFile` and `core.attributesFile` at
+     empty files in that directory so no global ignore or attribute state
+     applies.
+  2. Pin `core.autocrlf=false`, `core.eol=lf`, `core.symlinks=false`, and
+     `commit.gpgsign=false`. Identity is
      `CodeBleach Eval <eval@codebleach.invalid>`; timestamps are
      `2000-01-01T00:00:00+0000` (base) and `2000-01-02T00:00:00+0000`
      (head); messages are `eval base <id>` and `eval head <id>`.
-  3. Commit the full `base/` snapshot, then replace the working tree with the
-     full `head/` snapshot (removing base-only files) and commit it.
+  3. Build each commit from exact fixture bytes: for every file in sorted
+     path order, `git hash-object -w --no-filters --stdin` (raw bytes; no
+     clean filter and no `.gitattributes` lookup), then
+     `git update-index --add --cacheinfo 100644,<blob>,<path>` against a
+     fresh `GIT_INDEX_FILE`, then `git write-tree` and `git commit-tree`;
+     the head commit's parent is base. `update-index --cacheinfo` never
+     consults `.gitignore`, so an ignored fixture file still enters the full
+     snapshot. Update `refs/heads/main` to head; materialization needs no
+     worktree checkout.
   4. Record `git rev-parse` SHAs. The runner records actual SHAs; byte-stable
-     SHAs across OSes are the goal and must be tested on Windows.
+     SHAs across OSes are required and tested on Windows, including a fixture
+     whose root contains `.gitignore` (ignoring one committed file) and
+     `.gitattributes` (`text`, `eol=lf`, `ident`). The test asserts every
+     committed blob equals the fixture bytes and both SHAs are stable.
 - All Git calls are argv arrays through the existing bounded subprocess
   helper. Fixture code, package scripts, lifecycle hooks, tests, builds, and
   binaries are never executed. Network/remote Git operations are forbidden.
@@ -400,25 +418,43 @@ Report:
   userSha256, maxTokens, temperature, promptVersion, promptHash,
   rawOutputSchemaVersion, jsonSchemaSha256}))`. Optional fields serialize as
   `null`, never omitted. `jsonSchemaSha256` hashes the serialized request
-  schema, not the Zod object. Timeout, abort signal, run/session ID, PR
-  metadata, and base/head SHAs are excluded.
+  schema, not the Zod object. Timeout, abort signal, run/session ID, and
+  base/head SHAs are excluded from the key. PR identity is also excluded
+  from the semantic key but is enforced in the entry scope below, so an
+  identical request on another PR cannot read the entry.
 - Entry schema version 1 stores only: key, provider, model, created/expiry
   timestamps, the schema-valid `RawReviewOutput`, and optional original usage
-  for labeled savings diagnostics. It never stores prompts, source,
-  `LlmResponse.raw`, auth data, session IDs, failed output, or validation
-  results.
-- Cache root is `<process.cwd()>/.reviewer-cache/primary-v1/<repoScope>/`,
+  for labeled savings diagnostics. It never stores full source files,
+  prompts, `LlmResponse.raw`, auth data, session IDs, failed output, or
+  validation results. Schema-valid findings can embed evidence/source quotes,
+  so every entry is sensitive code-derived data at rest and carries the
+  protections below; P8-06 documents that explicitly.
+- Cache root is
+  `<process.cwd()>/.reviewer-cache/primary-v1/<repoScope>/<prScope>/`,
   resolved once, where `repoScope = sha256(canonical absolute resolved repo
-  root)` namespaces entries per reviewed repository. The root is derived from
+  root)` namespaces entries per reviewed repository and `prScope` is
+  `pr-<number>` when the run resolved pull-request identity through the same
+  preflight used for publishing, otherwise `local`. The root is derived from
   the process working directory, never from `--repo`: a run whose cwd is the
-  reviewed repository root writes to that repository's Git-ignored
-  `.reviewer-cache/`, while a fixture run launched from elsewhere never writes
-  into the temp fixture tree. Entries are not shared across repositories or PR
-  numbers.
-- Clear procedure is documented (safe deletion of the cache root, or a clear
-  command) and no cache data is ever committed. Restrictive permissions
-  (`0600` where supported) and their Windows no-op behavior are documented in
-  P8-06.
+  reviewed repository root writes to that repository's `.reviewer-cache/`,
+  while a fixture run launched from elsewhere never writes into the temp
+  fixture tree. Entries are never shared across repositories or PR numbers:
+  a different PR number resolves to a different root, and a PR-numbered run
+  never reads the `local` scope. Head SHA is not in the root because
+  exact-request reuse across head SHAs is intended; the completion is still
+  re-normalized for the current head.
+- Before the first write, the runner verifies the cache root is ignored: when
+  the root lies inside a Git work tree, `git check-ignore -q` must succeed for
+  it or the run fails before provider work with `CONFIG_INVALID`
+  (`CACHE_ROOT_NOT_IGNORED`); a root outside any work tree needs no ignore
+  check. This keeps entries uncommittable even when the reviewed repository
+  lacks a `.reviewer-cache/` entry.
+- Entries are sensitive at rest. P8-06 documents local-only storage, `0600`
+  files and `0700` directories where supported (and the Windows no-op), the
+  30-day TTL and entry/byte bounds, the clear procedure (safe deletion of the
+  cache root or a clear command), and the rule that cache data is never
+  committed, uploaded, or shared. `evals/reports/` and `.reviewer-cache/`
+  stay Git-ignored.
 - Bounds: 512 entries, 25 MiB total, 30-day TTL, 2 MiB per entry. Expired or
   oversized writes are skipped; over-cap writes evict expired entries first,
   then oldest `createdAt` with filename as the deterministic tie-break.
@@ -467,7 +503,8 @@ Report:
   publishing, and no publisher. The workflow documents that repository
   consent does not replace the separate OpenCode workspace training-data
   toggle.
-- Every third-party action is pinned to a full commit SHA. Reuse the verified
+- Every third-party action is pinned to a full commit SHA with its release tag
+  in a comment. Re-check each SHA instead of guessing. Reuse the verified
   in-tree pins from `review.yml` (checkout, setup-bun, upload-artifact); do
   not invent new pins.
 - The job runs the full corpus, fails on incomplete cases or failed gates,

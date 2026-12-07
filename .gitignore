@@ -1,6 +1,7 @@
 node_modules/
 .reviewer-out/
 .reviewer-cache/
+evals/reports/
 .env
 .env.*
 *.tmp
