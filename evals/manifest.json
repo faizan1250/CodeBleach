@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "primary-v1",
+  "cases": ["template-clean-002", "template-synthetic-001"]
+}

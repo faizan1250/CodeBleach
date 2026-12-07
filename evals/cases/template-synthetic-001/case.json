@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "template-synthetic-001",
+  "kind": "synthetic-bug",
+  "language": "typescript",
+  "fixture": { "baseDir": "base", "headDir": "head" },
+  "provenance": {
+    "kind": "authored",
+    "license": "MIT",
+    "note": "Scaffolding template for the P8-01 contract. Not corpus data; expected label is pending independent gold review."
+  },
+  "expected": [{ "file": "src/format.ts", "line": 2, "lineTolerance": 1, "category": "null-handling" }],
+  "goldReview": { "status": "pending", "reviewCount": 0 }
+}
