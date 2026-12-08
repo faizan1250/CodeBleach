@@ -304,8 +304,11 @@ export function buildChildEnv(base: EnvRecord, options: { readonly includeOperat
 
 export function buildReviewArgs(input: ReviewArgInput, cliPath: string): string[] {
   // Always dry-run: the eval path can never construct a publisher or publish.
+  // --no-env-file keeps the review child from re-adding .env values (including
+  // GITHUB_TOKEN or PR identity) that the allowlisted environment deleted.
   // --no-llm and --convention-advisory are deliberately absent.
   return [
+    "--no-env-file",
     "run",
     cliPath,
     "review",
@@ -1135,7 +1138,7 @@ async function runTestFixturesCli(args: readonly string[]): Promise<number> {
   }
   try {
     const result = await runProcess({
-      cmd: [process.execPath, "test", ...files],
+      cmd: [process.execPath, "--no-env-file", "test", ...files],
       cwd: REPO_ROOT,
       timeoutMs: TEST_FIXTURES_TIMEOUT_MS,
       maxStdoutBytes: 8 * 1024 * 1024,

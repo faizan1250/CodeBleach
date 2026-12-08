@@ -406,6 +406,7 @@ describe("eval runner invocation safety", () => {
       "/repo/src/cli/index.ts",
     );
     expect(args).toContain("--dry-run");
+    expect(args).toContain("--no-env-file");
     expect(args).toContain("review");
     for (const forbidden of ["--no-llm", "--convention-advisory", "--cache", "--demo"]) {
       expect(args).not.toContain(forbidden);

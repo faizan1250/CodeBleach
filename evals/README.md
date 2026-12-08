@@ -65,8 +65,9 @@ prompt, provider, review engine, or validator.
 - `live` materializes each selected fixture, then spawns
   `bun src/cli/index.ts review --base <sha> --head <sha> --repo <temp>
   --out <case-dir> --dry-run`. It never passes `--no-llm`,
-  `--convention-advisory`, or a publishing mode, and the child environment is
-  an allowlist that excludes `GITHUB_TOKEN` and PR identity variables.
+  `--convention-advisory`, or a publishing mode; `--no-env-file` stops Bun from
+  re-adding `.env` values, and the child environment is an allowlist that
+  excludes `GITHUB_TOKEN` and PR identity variables.
 - `live` is default-off and operator-gated. Without `OPENCODE_API_KEY` and
   exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`, every selected case is
   recorded as `pending` and nothing executes. The production provider is
