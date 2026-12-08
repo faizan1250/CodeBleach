@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { FixtureResult, MaterializedFixture, MaterializeOptions } from "../../evals/fixture-repo.ts";
 import type { CaseSummary, CorpusValidation } from "../../evals/validate.ts";
 import {
   buildChildEnv,
@@ -74,7 +75,7 @@ function validArtifact(overrides: Record<string, unknown> = {}): Record<string, 
     status: "completed",
     stages: [{ name: "diff", status: "completed", ms: 1 }],
     config: { version: 1 },
-    diff: { files: [] },
+    diff: { baseSha: "a".repeat(40), headSha: "b".repeat(40), mergeBase: "a".repeat(40), files: [] },
     units: [],
     contextStatus: "complete",
     contextDiagnostics: null,
@@ -107,6 +108,7 @@ interface Harness {
   readonly deps: Partial<RunnerDeps>;
   readonly executed: CaseExecutionRequest[];
   readonly materialized: string[];
+  readonly materializeOptions: (MaterializeOptions | undefined)[];
   readonly cleanups: string[];
 }
 
@@ -115,14 +117,23 @@ function makeHarness(options: {
   readonly artifact?: (request: CaseExecutionRequest) => Record<string, unknown> | null;
   readonly execution?: (request: CaseExecutionRequest) => CaseExecution | Promise<CaseExecution>;
   readonly fixtureFailure?: boolean;
+  readonly materialize?: (
+    caseId: string,
+    caseDir: string,
+    materializeOptions: MaterializeOptions | undefined,
+  ) => Promise<FixtureResult<MaterializedFixture>>;
+  readonly cleanup?: (dir: string) => Promise<void>;
 }): Harness {
   const executed: CaseExecutionRequest[] = [];
   const materialized: string[] = [];
+  const materializeOptions: (MaterializeOptions | undefined)[] = [];
   const cleanups: string[] = [];
   const validation = options.validation ?? corpus([summary("case-a")]);
   const deps: Partial<RunnerDeps> = {
     validateCorpus: () => Promise.resolve(validation),
-    materializeFixture: async (caseId) => {
+    materializeFixture: async (caseId, caseDir, requestedOptions) => {
+      materializeOptions.push(requestedOptions);
+      if (options.materialize !== undefined) return options.materialize(caseId, caseDir, requestedOptions);
       if (options.fixtureFailure === true) {
         return {
           ok: false,
@@ -140,7 +151,8 @@ function makeHarness(options: {
           fixtureHash: `materialized-${caseId}`,
           cleanup: async () => {
             cleanups.push(dir);
-            await rm(dir, { recursive: true, force: true });
+            if (options.cleanup !== undefined) await options.cleanup(dir);
+            else await rm(dir, { recursive: true, force: true });
           },
         },
       };
@@ -162,7 +174,7 @@ function makeHarness(options: {
     },
     now: () => Date.now(),
   };
-  return { deps, executed, materialized, cleanups };
+  return { deps, executed, materialized, materializeOptions, cleanups };
 }
 
 async function withReportsRoot<T>(run: (reportsRoot: string) => Promise<T>): Promise<T> {
@@ -174,6 +186,19 @@ async function withReportsRoot<T>(run: (reportsRoot: string) => Promise<T>): Pro
   }
 }
 
+// Resolves only when the runner's deadline signal aborts; proves in-flight
+// materialization is actually cancellable.
+function abortedFixture(options: MaterializeOptions | undefined): Promise<FixtureResult<MaterializedFixture>> {
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      resolve({ ok: false, issues: [{ code: "fixture_git_failed", path: "case-a", message: "git aborted" }] });
+    };
+    const signal = options?.signal;
+    if (signal?.aborted === true) finish();
+    else signal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
 function runOptions(
   reportsRoot: string,
   deps: Partial<RunnerDeps>,
@@ -182,6 +207,9 @@ function runOptions(
     readonly selection?: EvalSelectionInput;
     readonly signal?: AbortSignal;
     readonly runId?: string;
+    readonly allowLive?: boolean;
+    readonly perCaseTimeoutMs?: number;
+    readonly runBudgetMs?: number;
   } = {},
 ): Parameters<typeof runEval>[0] {
   return {
@@ -190,6 +218,9 @@ function runOptions(
     runId: overrides.runId ?? "run-unit",
     ...(overrides.selection === undefined ? {} : { selection: overrides.selection }),
     env: overrides.env ?? VALID_ENV,
+    allowLive: overrides.allowLive ?? true,
+    ...(overrides.perCaseTimeoutMs === undefined ? {} : { perCaseTimeoutMs: overrides.perCaseTimeoutMs }),
+    ...(overrides.runBudgetMs === undefined ? {} : { runBudgetMs: overrides.runBudgetMs }),
     ...(overrides.signal === undefined ? {} : { signal: overrides.signal }),
     deps,
   };
@@ -338,6 +369,18 @@ describe("eval runner eligibility and cleanup", () => {
     });
   });
 
+  test("live without --allow-live is pending even with key and consent", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({});
+      const result = await runEval(runOptions(reportsRoot, harness.deps, { allowLive: false }));
+      expect(result.exitCode).toBe(3);
+      expect(result.report.status).toBe("pending");
+      expect(result.report.cases[0]?.code).toBe("operator_gate_missing");
+      expect(harness.materializeOptions).toEqual([]);
+      expect(harness.executed).toEqual([]);
+    });
+  });
+
   test("timeout is failed and the fixture is removed", async () => {
     await withReportsRoot(async (reportsRoot) => {
       const harness = makeHarness({
@@ -368,6 +411,131 @@ describe("eval runner eligibility and cleanup", () => {
       expect(result.report.cases[0]?.status).toBe("not-run");
       expect(result.report.cases[0]?.code).toBe("run_cancelled");
       expect(harness.executed).toEqual([]);
+    });
+  });
+
+  test("passes the per-case deadline to materialization and execution", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({});
+      const result = await runEval(runOptions(reportsRoot, harness.deps, { perCaseTimeoutMs: 1234 }));
+      expect(result.report.cases[0]?.status).toBe("complete");
+      expect(harness.materializeOptions[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect(harness.materializeOptions[0]?.signal).toBe(harness.executed[0]?.signal);
+      expect(harness.executed[0]?.timeoutMs).toBe(1234);
+      expect(harness.executed[0]?.signal).toBeInstanceOf(AbortSignal);
+    });
+  });
+
+  test("fixture materialization that outlives the deadline is case_timeout", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({ materialize: (_caseId, _caseDir, options) => abortedFixture(options) });
+      const result = await runEval(runOptions(reportsRoot, harness.deps, { perCaseTimeoutMs: 25 }));
+      expect(result.report.cases[0]?.status).toBe("failed");
+      expect(result.report.cases[0]?.code).toBe("case_timeout");
+      expect(result.report.cases[0]?.message).toContain("per-case deadline");
+      expect(harness.executed).toEqual([]);
+    });
+  });
+
+  test("in-flight child abort at the deadline is case_timeout, not case_aborted", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({
+        execution: (request) =>
+          new Promise((resolve) => {
+            const finish = (): void =>
+              resolve({ ok: false, code: "case_aborted", message: "child aborted", durationMs: 1 });
+            if (request.signal?.aborted === true) finish();
+            else request.signal?.addEventListener("abort", finish, { once: true });
+          }),
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps, { perCaseTimeoutMs: 25 }));
+      expect(result.report.cases[0]?.status).toBe("failed");
+      expect(result.report.cases[0]?.code).toBe("case_timeout");
+    });
+  });
+
+  test("materialization that outlives the run budget is run_budget_exceeded", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({ materialize: (_caseId, _caseDir, options) => abortedFixture(options) });
+      const deps = { ...harness.deps, now: () => 0 };
+      const result = await runEval(runOptions(reportsRoot, deps, { perCaseTimeoutMs: 60_000, runBudgetMs: 500 }));
+      expect(result.report.cases[0]?.status).toBe("failed");
+      expect(result.report.cases[0]?.code).toBe("run_budget_exceeded");
+      expect(harness.executed).toEqual([]);
+    });
+  });
+
+  test("an exhausted budget marks later cases not-run", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      let clock = 0;
+      const harness = makeHarness({
+        validation: corpus([summary("case-a"), summary("case-b")]),
+        execution: async (request): Promise<CaseExecution> => {
+          clock = 10_000;
+          await writeFile(join(request.outputDir, "run.json"), JSON.stringify(validArtifact(), null, 2));
+          return { ok: true, exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array(), durationMs: 1 };
+        },
+      });
+      const deps = { ...harness.deps, now: () => clock };
+      const result = await runEval(runOptions(reportsRoot, deps, { runBudgetMs: 1_000 }));
+      expect(result.report.cases[0]?.status).toBe("complete");
+      expect(result.report.cases[1]?.status).toBe("not-run");
+      expect(result.report.cases[1]?.code).toBe("run_budget_exceeded");
+    });
+  });
+
+  test("a cleanup failure downgrades a complete case to case_cleanup_failed", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({
+        cleanup: async (dir) => {
+          await rm(dir, { recursive: true, force: true });
+          throw new Error("cleanup boom");
+        },
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cases[0]?.status).toBe("failed");
+      expect(result.report.cases[0]?.code).toBe("case_cleanup_failed");
+      expect(result.report.cases[0]?.message).toContain("cleanup boom");
+    });
+  });
+
+  test("case_output_limit keeps captured output in the sidecars", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({
+        execution: async (): Promise<CaseExecution> => ({
+          ok: false,
+          code: "case_output_limit",
+          message: "child exceeded stdout limit",
+          stdout: new TextEncoder().encode("partial stdout\n"),
+          stderr: new TextEncoder().encode("partial stderr\n"),
+          durationMs: 2,
+        }),
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cases[0]?.code).toBe("case_output_limit");
+      const caseDir = join(result.outDir, "cases", "case-a");
+      expect(await readFile(join(caseDir, "stdout.log"), "utf8")).toBe("partial stdout\n");
+      const stderr = await readFile(join(caseDir, "stderr.log"), "utf8");
+      expect(stderr).toContain("partial stderr");
+      expect(stderr).toContain("child exceeded stdout limit");
+    });
+  });
+
+  test("a spawn failure still writes the failure reason to stderr.log", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({
+        execution: async (): Promise<CaseExecution> => ({
+          ok: false,
+          code: "case_spawn_failed",
+          message: "failed to spawn review child",
+          durationMs: 1,
+        }),
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cases[0]?.code).toBe("case_spawn_failed");
+      const caseDir = join(result.outDir, "cases", "case-a");
+      expect(await readFile(join(caseDir, "stdout.log"), "utf8")).toBe("");
+      expect(await readFile(join(caseDir, "stderr.log"), "utf8")).toContain("failed to spawn review child");
     });
   });
 
@@ -442,11 +610,36 @@ describe("eval runner invocation safety", () => {
     expect(withoutOperator[TRAINING_OPT_IN_ENV]).toBeUndefined();
   });
 
+  test("matches Windows Path/windir casing and emits allowlist spelling", () => {
+    const env = buildChildEnv({ Path: "C:\\Windows\\System32", windir: "C:\\Windows" });
+    expect(env.PATH).toBe("C:\\Windows\\System32");
+    expect(env.WINDIR).toBe("C:\\Windows");
+    expect(Object.hasOwn(env, "Path")).toBe(false);
+    expect(Object.hasOwn(env, "windir")).toBe(false);
+  });
+
+  test("an ambient allowlisted key is not forwarded unless supplied", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({});
+      const ambientPath = process.env.PATH;
+      expect(ambientPath).toBeDefined();
+
+      await runEval(runOptions(reportsRoot, harness.deps, { env: { ...VALID_ENV, Path: "C:\\isolated" } }));
+      expect(harness.executed[0]?.env.PATH).toBe("C:\\isolated");
+      expect(harness.executed[0]?.env.PATH).not.toBe(ambientPath);
+
+      harness.executed.length = 0;
+      await runEval(runOptions(reportsRoot, harness.deps, { env: VALID_ENV, runId: "run-unit-2" }));
+      expect(harness.executed[0]?.env.PATH).toBeUndefined();
+    });
+  });
+
   test("rejects --no-llm and --convention-advisory as live modes", async () => {
     expect(await runEvalCli(["live", "--no-llm"])).toBe(2);
     expect(await runEvalCli(["live", "--convention-advisory"])).toBe(2);
     expect(await runEvalCli(["live", "--case", "a", "--max-cases", "1"])).toBe(2);
     expect(await runEvalCli(["live", "--case", "not-a-real-case"])).toBe(2);
+    expect(await runEvalCli(["live", "--allow-live", "--case", "not-a-real-case"])).toBe(2);
   });
 
   test("rejects report paths outside the reports root", async () => {
@@ -497,7 +690,39 @@ describe("eval runner selection and wiring", () => {
       ok: false,
       code: "case_diff_missing",
     });
+    expect(inspectRunArtifact(validArtifact({ diff: {} }))).toMatchObject({
+      ok: false,
+      code: "case_diff_missing",
+    });
+    expect(
+      inspectRunArtifact(
+        validArtifact({
+          diff: {
+            baseSha: "a".repeat(40),
+            headSha: "b".repeat(40),
+            mergeBase: "a".repeat(40),
+            files: [{ path: "src/a.ts" }],
+          },
+        }),
+      ),
+    ).toMatchObject({ ok: false, code: "case_diff_missing" });
+    expect(
+      inspectRunArtifact(
+        validArtifact({
+          diff: {
+            baseSha: "a".repeat(40),
+            headSha: "b".repeat(40),
+            mergeBase: "a".repeat(40),
+            files: [{ path: "src/a.ts", status: "modified" }],
+          },
+        }),
+      ).ok,
+    ).toBe(true);
     expect(inspectRunArtifact(validArtifact({ validationSummary: null }))).toMatchObject({
+      ok: false,
+      code: "case_validation_missing",
+    });
+    expect(inspectRunArtifact(validArtifact({ validationSummary: {} }))).toMatchObject({
       ok: false,
       code: "case_validation_missing",
     });

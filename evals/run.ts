@@ -58,6 +58,15 @@ const CHILD_ENV_ALLOWLIST: readonly string[] = [
   TRAINING_OPT_IN_ENV,
 ];
 
+// Windows exposes Path/windir with non-canonical casing; match case-insensitively
+// and emit the allowlist spelling so the child env is authoritative.
+const CHILD_ENV_CANONICAL: ReadonlyMap<string, string> = new Map(
+  CHILD_ENV_ALLOWLIST.map((key) => [key.toLowerCase(), key]),
+);
+const OPERATOR_ENV_KEYS: ReadonlySet<string> = new Set(
+  [API_KEY_ENV, TRAINING_OPT_IN_ENV].map((key) => key.toLowerCase()),
+);
+
 type EnvRecord = Record<string, string | undefined>;
 
 export class EvalUsageError extends Error {
@@ -218,6 +227,8 @@ export type CaseExecution =
       readonly code: CaseExecutionFailureCode;
       readonly message: string;
       readonly durationMs: number;
+      readonly stdout?: Uint8Array | undefined;
+      readonly stderr?: Uint8Array | undefined;
     };
 
 export interface CaseExecutor {
@@ -247,6 +258,8 @@ export interface RunEvalOptions {
   readonly out?: string | undefined;
   readonly selection?: EvalSelectionInput | undefined;
   readonly env: EnvRecord;
+  /** Explicit operator opt-in (`--allow-live`); the env gate alone is not enough. */
+  readonly allowLive: boolean;
   readonly signal?: AbortSignal | undefined;
   readonly perCaseTimeoutMs?: number | undefined;
   readonly runBudgetMs?: number | undefined;
@@ -263,6 +276,25 @@ function errorMessage(error: unknown): string {
 
 function bounded(value: string): string {
   return value.length > MAX_MESSAGE_CHARS ? `${value.slice(0, MAX_MESSAGE_CHARS)}…` : value;
+}
+
+const UTF8_ENCODER = new TextEncoder();
+const EMPTY_BYTES = new Uint8Array();
+
+function capLogBytes(bytes: Uint8Array, limit: number): Uint8Array {
+  return bytes.byteLength > limit ? bytes.subarray(0, limit) : bytes;
+}
+
+// Keep captured stderr and append the bounded failure reason without exceeding
+// the sidecar cap.
+function failureStderr(stderr: Uint8Array, message: string): Uint8Array {
+  const note = UTF8_ENCODER.encode(`\n[runner] ${bounded(message)}\n`);
+  const budget = Math.max(0, CASE_STDERR_LIMIT_BYTES - note.byteLength);
+  const head = stderr.byteLength > budget ? stderr.subarray(0, budget) : stderr;
+  const out = new Uint8Array(head.byteLength + note.byteLength);
+  out.set(head, 0);
+  out.set(note, head.byteLength);
+  return out;
 }
 
 function fsErrorCode(error: unknown): string | undefined {
@@ -285,19 +317,18 @@ function nonNegativeInteger(value: unknown): number | null {
 
 export function buildChildEnv(base: EnvRecord, options: { readonly includeOperatorEnv?: boolean } = {}): EnvRecord {
   const includeOperator = options.includeOperatorEnv !== false;
-  const allowed = new Set(CHILD_ENV_ALLOWLIST);
-  if (!includeOperator) {
-    allowed.delete(API_KEY_ENV);
-    allowed.delete(TRAINING_OPT_IN_ENV);
-  }
   const env: EnvRecord = {};
-  for (const key of Object.keys(base)) {
-    if (!allowed.has(key)) env[key] = undefined;
-  }
-  for (const key of CHILD_ENV_ALLOWLIST) {
-    if (!allowed.has(key)) continue;
-    const value = base[key];
-    if (value !== undefined) env[key] = value;
+  for (const [key, value] of Object.entries(base)) {
+    const canonical = CHILD_ENV_CANONICAL.get(key.toLowerCase());
+    if (canonical === undefined) {
+      env[key] = undefined;
+      continue;
+    }
+    if (!includeOperator && OPERATOR_ENV_KEYS.has(canonical.toLowerCase())) {
+      env[canonical] = undefined;
+      continue;
+    }
+    if (value !== undefined) env[canonical] = value;
   }
   return env;
 }
@@ -356,6 +387,16 @@ export function classifyCaseExecutionError(error: unknown): {
   return { code: "case_spawn_failed", message };
 }
 
+function failureOutput(error: unknown): { stdout?: Uint8Array; stderr?: Uint8Array } {
+  if (!(error instanceof ReviewerError) || !isRecord(error.cause)) return {};
+  const stdout = error.cause.stdout;
+  const stderr = error.cause.stderr;
+  return {
+    ...(stdout instanceof Uint8Array ? { stdout } : {}),
+    ...(stderr instanceof Uint8Array ? { stderr } : {}),
+  };
+}
+
 export function createChildCaseExecutor(input: { readonly repoRoot: string; readonly cliPath: string }): CaseExecutor {
   return {
     async execute(request: CaseExecutionRequest): Promise<CaseExecution> {
@@ -368,6 +409,8 @@ export function createChildCaseExecutor(input: { readonly repoRoot: string; read
           maxStdoutBytes: CASE_STDOUT_LIMIT_BYTES,
           maxStderrBytes: CASE_STDERR_LIMIT_BYTES,
           env: request.env,
+          inheritEnv: false,
+          includeFailureOutput: true,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
@@ -379,7 +422,7 @@ export function createChildCaseExecutor(input: { readonly repoRoot: string; read
         };
       } catch (error) {
         const failure = classifyCaseExecutionError(error);
-        return { ok: false, ...failure, durationMs: Date.now() - started };
+        return { ok: false, ...failure, ...failureOutput(error), durationMs: Date.now() - started };
       }
     },
   };
@@ -459,6 +502,23 @@ function configHashOf(value: unknown): string | null {
   }
 }
 
+const CHANGED_FILE_STATUSES: ReadonlySet<string> = new Set(["added", "modified", "deleted", "renamed"]);
+
+// Artifact v2 DiffResult: the SHAs identify the reviewed range and `files`
+// carries ChangedFile entries. Empty files is a valid (no-change) diff.
+function isDiffResult(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (typeof value.baseSha !== "string" || typeof value.headSha !== "string") return false;
+  if (typeof value.mergeBase !== "string" || !Array.isArray(value.files)) return false;
+  return value.files.every(
+    (file) =>
+      isRecord(file) &&
+      typeof file.path === "string" &&
+      typeof file.status === "string" &&
+      CHANGED_FILE_STATUSES.has(file.status),
+  );
+}
+
 function artifactFailure(code: EvalCaseCode, message: string): RunArtifactInspection {
   return { ok: false, code, message: bounded(message) };
 }
@@ -482,11 +542,15 @@ export function inspectRunArtifact(value: unknown): RunArtifactInspection {
   if (value.reviewUnitsFailed !== 0) {
     return artifactFailure("case_units_failed", `reviewUnitsFailed is ${String(value.reviewUnitsFailed)}`);
   }
-  if (value.diff === null || value.diff === undefined || !isRecord(value.diff)) {
-    return artifactFailure("case_diff_missing", "diff is null or not an object");
+  if (!isDiffResult(value.diff)) {
+    return artifactFailure("case_diff_missing", "diff lacks the artifact v2 DiffResult shape");
   }
-  if (value.validationSummary === null || value.validationSummary === undefined || !isRecord(value.validationSummary)) {
-    return artifactFailure("case_validation_missing", "validationSummary is null or not an object");
+  const validationSummary = copyValidationSummary(value.validationSummary);
+  if (validationSummary === null) {
+    return artifactFailure(
+      "case_validation_missing",
+      "validationSummary lacks the artifact v2 ValidationSummary shape",
+    );
   }
   if ("error" in value && value.error !== undefined && value.error !== null) {
     return artifactFailure("case_error_present", "run.json carries a persisted error");
@@ -509,7 +573,7 @@ export function inspectRunArtifact(value: unknown): RunArtifactInspection {
       },
       usage: copyUsage(value.reviewUsage),
       stages: copyStages(value.stages),
-      validationSummary: copyValidationSummary(value.validationSummary),
+      validationSummary,
     },
   };
 }
@@ -693,6 +757,7 @@ async function executeOneCase(input: {
   readonly outputDir: string;
   readonly summary: CaseSummary | undefined;
   readonly timeoutMs: number;
+  readonly timeoutCode: "case_timeout" | "run_budget_exceeded";
   readonly signal: AbortSignal | undefined;
   readonly env: EnvRecord;
   readonly deps: RunnerDeps;
@@ -703,18 +768,50 @@ async function executeOneCase(input: {
   let cleanupError: string | null = null;
   let result: EvalCaseResult | null = null;
 
-  try {
-    const material = await input.deps.materializeFixture(
-      input.caseId,
-      input.caseDir,
-      input.signal === undefined ? {} : { signal: input.signal },
+  const callerAborted = (): boolean => input.signal?.aborted === true;
+  let timedOut = false;
+  const deadline = new AbortController();
+  const onCallerAbort = (): void => deadline.abort();
+  if (callerAborted()) deadline.abort();
+  else input.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    deadline.abort();
+  }, input.timeoutMs);
+  const signal = deadline.signal;
+
+  // A deadline reached through the combined signal is not reported as a plain
+  // abort: the cause decides between the case deadline and the run budget.
+  const deadlineCode = (): EvalCaseCode | null => {
+    if (callerAborted()) return "case_aborted";
+    if (timedOut) return input.timeoutCode;
+    return null;
+  };
+  const timeoutMessage = (): string =>
+    input.timeoutCode === "case_timeout"
+      ? `case exceeded the ${input.timeoutMs}ms per-case deadline`
+      : "case exceeded the remaining run budget";
+  const writeFailureLogs = async (
+    stdout: Uint8Array | undefined,
+    stderr: Uint8Array | undefined,
+    message: string,
+  ): Promise<void> => {
+    await writeFile(join(input.outputDir, "stdout.log"), capLogBytes(stdout ?? EMPTY_BYTES, CASE_STDOUT_LIMIT_BYTES));
+    await writeFile(
+      join(input.outputDir, "stderr.log"),
+      failureStderr(capLogBytes(stderr ?? EMPTY_BYTES, CASE_STDERR_LIMIT_BYTES), message),
     );
+  };
+
+  try {
+    const material = await input.deps.materializeFixture(input.caseId, input.caseDir, { signal });
     if (!material.ok) {
+      const forced = deadlineCode();
       result = completedCaseResult({
         caseId: input.caseId,
-        status: "ineligible",
-        code: "case_fixture_invalid",
-        message: fixtureIssueMessage(material.issues),
+        status: forced === null ? "ineligible" : "failed",
+        code: forced ?? "case_fixture_invalid",
+        message: forced === null ? fixtureIssueMessage(material.issues) : timeoutMessage(),
         durationMs: input.deps.now() - started,
         summary: input.summary,
         fixture: null,
@@ -730,17 +827,32 @@ async function executeOneCase(input: {
         baseSha: material.value.baseSha,
         headSha: material.value.headSha,
         timeoutMs: input.timeoutMs,
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        signal,
         env: input.env,
       });
       const durationMs = input.deps.now() - started;
+      const forced = deadlineCode();
       if (!execution.ok) {
-        await writeFile(join(input.outputDir, "stderr.log"), `${bounded(execution.message)}\n`, "utf8");
+        const code = forced ?? (execution.code === "case_timeout" ? input.timeoutCode : execution.code);
+        const message = forced === null ? execution.message : timeoutMessage();
+        await writeFailureLogs(execution.stdout, execution.stderr, message);
         result = completedCaseResult({
           caseId: input.caseId,
           status: "failed",
-          code: execution.code,
-          message: execution.message,
+          code,
+          message,
+          durationMs,
+          summary: input.summary,
+          fixture: material.value,
+          view: null,
+        });
+      } else if (forced !== null) {
+        await writeFailureLogs(execution.stdout, execution.stderr, timeoutMessage());
+        result = completedCaseResult({
+          caseId: input.caseId,
+          status: "failed",
+          code: forced,
+          message: timeoutMessage(),
           durationMs,
           summary: input.summary,
           fixture: material.value,
@@ -787,17 +899,20 @@ async function executeOneCase(input: {
       }
     }
   } catch (error) {
+    const forced = deadlineCode();
     result = completedCaseResult({
       caseId: input.caseId,
       status: "failed",
-      code: "case_internal_error",
-      message: errorMessage(error),
+      code: forced ?? "case_internal_error",
+      message: forced === null ? errorMessage(error) : timeoutMessage(),
       durationMs: input.deps.now() - started,
       summary: input.summary,
       fixture: materialized,
       view: null,
     });
   } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onCallerAbort);
     if (materialized !== null) {
       try {
         await materialized.cleanup();
@@ -966,13 +1081,13 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunResult> {
   }
 
   const apiKey = options.env[API_KEY_ENV];
-  if (!isTrainingOptIn(options.env) || apiKey === undefined || apiKey.length === 0) {
+  if (!options.allowLive || !isTrainingOptIn(options.env) || apiKey === undefined || apiKey.length === 0) {
     const cases = selection.caseIds.map((id) =>
       baseCaseResult({
         caseId: id,
         status: "pending",
         code: "operator_gate_missing",
-        message: `live execution requires ${API_KEY_ENV} and ${TRAINING_OPT_IN_ENV}=true`,
+        message: `live execution requires --allow-live, ${API_KEY_ENV}, and ${TRAINING_OPT_IN_ENV}=true`,
         summary: summaries.get(id),
       }),
     );
@@ -997,7 +1112,7 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunResult> {
     throw new EvalUsageError("run budget must be a positive finite number");
   }
   const deadline = startedAtMs + runBudgetMs;
-  const childEnv = buildChildEnv({ ...process.env, ...options.env });
+  const childEnv = buildChildEnv(options.env);
   const cases: EvalCaseResult[] = [];
 
   for (const id of selection.caseIds) {
@@ -1039,12 +1154,15 @@ export async function runEval(options: RunEvalOptions): Promise<EvalRunResult> {
       );
       continue;
     }
+    const timeoutMs = Math.min(perCaseTimeoutMs, remaining);
+    const timeoutCode = remaining <= perCaseTimeoutMs ? "run_budget_exceeded" : "case_timeout";
     const result = await executeOneCase({
       caseId: id,
       caseDir: join(options.root, "cases", id),
       outputDir: join(outDir, "cases", id),
       summary,
-      timeoutMs: Math.min(perCaseTimeoutMs, remaining),
+      timeoutMs,
+      timeoutCode,
       signal: options.signal,
       env: childEnv,
       deps,
@@ -1075,17 +1193,32 @@ const USAGE = `codebleach eval runner
 usage:
   bun evals/run.ts validate [--root <evals-dir>]
   bun evals/run.ts test-fixtures
-  bun evals/run.ts live [--case <id>]... [--max-cases <n>] [--out <dir>] [--run-id <id>]
+  bun evals/run.ts live --allow-live [--case <id>]... [--max-cases <n>] [--out <dir>] [--run-id <id>]
 
 live always runs the production CLI with --dry-run: no publisher, no GitHub token,
-no --no-llm, and no --convention-advisory. It needs OPENCODE_API_KEY plus
-CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true; otherwise every selected case is
-recorded as pending and nothing executes. A full run additionally requires
-suiteReady: true. Subsets (--case / --max-cases) are marked partial and are
-never baseline-eligible. Reports are written under evals/reports/ (git-ignored).`;
+no --no-llm, and no --convention-advisory. It needs --allow-live plus
+OPENCODE_API_KEY and CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true; otherwise every
+selected case is recorded as pending and nothing executes. A full run
+additionally requires suiteReady: true. Subsets (--case / --max-cases) are marked
+partial and are never baseline-eligible. Reports are written under
+evals/reports/ (git-ignored).
+
+Bun loads a repo-root .env automatically, so a cleared shell is not enough
+when .env defines the key or consent. Use
+\`bun --no-env-file evals/run.ts live ...\` to verify the pending path, and
+--allow-live to confirm live intent.`;
 
 const TEST_FIXTURES_USAGE = "usage: bun evals/run.ts test-fixtures";
-const LIVE_USAGE = `usage: bun evals/run.ts live [--case <id>]... [--max-cases <n>] [--out <dir>] [--run-id <id>]`;
+const LIVE_USAGE = `usage: bun evals/run.ts live --allow-live [--case <id>]... [--max-cases <n>] [--out <dir>] [--run-id <id>]
+
+--allow-live is required. Live mode also needs OPENCODE_API_KEY and exact
+CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true, plus suiteReady: true for a full
+corpus. Missing any gate records every selected case as pending
+(operator_gate_missing) and exits 3 before fixture materialization.
+
+Bun loads a repo-root .env automatically. If .env defines the key or consent, a
+cleared shell does not close the gate; use
+\`bun --no-env-file evals/run.ts live ...\` to verify the pending path.`;
 
 export function selectEvalTestFiles(unitFiles: readonly string[], integrationFiles: readonly string[]): string[] {
   const selected = [
@@ -1144,6 +1277,7 @@ async function runTestFixturesCli(args: readonly string[]): Promise<number> {
       maxStdoutBytes: 8 * 1024 * 1024,
       maxStderrBytes: 8 * 1024 * 1024,
       env: buildChildEnv(process.env, { includeOperatorEnv: false }),
+      inheritEnv: false,
     });
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
@@ -1161,6 +1295,7 @@ async function runLiveCli(args: readonly string[]): Promise<number> {
       "max-cases"?: string | undefined;
       out?: string | undefined;
       "run-id"?: string | undefined;
+      "allow-live"?: boolean | undefined;
       help?: boolean | undefined;
     };
     positionals: string[];
@@ -1175,6 +1310,7 @@ async function runLiveCli(args: readonly string[]): Promise<number> {
         "max-cases": { type: "string" },
         out: { type: "string" },
         "run-id": { type: "string" },
+        "allow-live": { type: "boolean", default: false },
         help: { type: "boolean", default: false },
       },
     });
@@ -1242,6 +1378,7 @@ async function runLiveCli(args: readonly string[]): Promise<number> {
           ...(maxCases === undefined ? {} : { maxCases }),
         },
         env: process.env,
+        allowLive: parsed.values["allow-live"] === true,
         signal: controller.signal,
       });
     } catch (error) {

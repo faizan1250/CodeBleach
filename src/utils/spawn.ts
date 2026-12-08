@@ -30,6 +30,9 @@ export interface ProcessFailureDetails {
   bufferedBytes?: number;
   exitCode?: number;
   timeoutMs?: number;
+  /** Present only when the caller sets includeFailureOutput. */
+  stdout?: Uint8Array;
+  stderr?: Uint8Array;
 }
 
 export interface RunProcessOptions {
@@ -39,6 +42,10 @@ export interface RunProcessOptions {
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
   env?: Record<string, string | undefined>;
+  /** Default true: merge the caller env over process.env. False sends exactly env. */
+  inheritEnv?: boolean;
+  /** Attach the buffered (already capped) stdout/stderr to failure details. */
+  includeFailureOutput?: boolean;
   signal?: AbortSignal;
   // Optional bytes/string fed to the child via a piped stdin stream
   // (e.g. object IDs for `git cat-file --batch-check`). Absent preserves
@@ -64,8 +71,13 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-function childEnv(extra: Record<string, string | undefined> | undefined): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
+function childEnv(
+  extra: Record<string, string | undefined> | undefined,
+  inheritEnv: boolean,
+): Record<string, string | undefined> {
+  // Strict mode exists so a caller that supplies an allowlisted env cannot be
+  // widened by ambient process.env values (evals child containment).
+  const env: Record<string, string | undefined> = inheritEnv ? { ...process.env } : {};
   for (const name of SCRUBBED_GIT_VARS) delete env[name];
   env["GIT_OPTIONAL_LOCKS"] = "0";
   if (extra !== undefined) {
@@ -125,7 +137,7 @@ export async function runProcess(options: RunProcessOptions): Promise<RunProcess
     const stdinBody = options.stdinData === undefined ? undefined : (new Response(options.stdinData).body ?? undefined);
     proc = Bun.spawn([...argv], {
       ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-      env: childEnv(options.env),
+      env: childEnv(options.env, options.inheritEnv !== false),
       stdout: "pipe",
       stderr: "pipe",
       ...(stdinBody === undefined ? { stdin: "ignore" as const } : { stdin: stdinBody as never }),
@@ -207,6 +219,10 @@ export async function runProcess(options: RunProcessOptions): Promise<RunProcess
       pump(proc.stderr as ReadableStream<Uint8Array> | null, "stderr", maxStderrBytes),
     ]);
     const exitCode = await proc.exited;
+    const failureOutput = (): Pick<ProcessFailureDetails, "stdout" | "stderr"> =>
+      options.includeFailureOutput === true
+        ? { stdout: concat(stdoutChunks, stdoutTotal), stderr: concat(stderrChunks, stderrTotal) }
+        : {};
 
     if (overflowStream !== null) {
       const cap = overflowStream === "stdout" ? maxStdoutBytes : maxStderrBytes;
@@ -217,16 +233,18 @@ export async function runProcess(options: RunProcessOptions): Promise<RunProcess
         limitBytes: cap,
         observedBytes: overflowObserved,
         bufferedBytes: buffered,
+        ...failureOutput(),
       });
     }
     if (timedOut) {
       throw failed(`command "${program}" timed out after ${timeoutMs}ms`, {
         reason: "timeout",
         timeoutMs,
+        ...failureOutput(),
       });
     }
     if (aborted) {
-      throw failed(`command "${program}" was aborted`, { reason: "abort" });
+      throw failed(`command "${program}" was aborted`, { reason: "abort", ...failureOutput() });
     }
     if (exitCode !== 0) {
       const tail = excerpt(concat(stderrChunks, stderrTotal));
@@ -234,7 +252,7 @@ export async function runProcess(options: RunProcessOptions): Promise<RunProcess
         tail.length === 0
           ? `command "${program}" exited with code ${exitCode}`
           : `command "${program}" exited with code ${exitCode}: ${tail}`,
-        { reason: "exit", exitCode },
+        { reason: "exit", exitCode, ...failureOutput() },
       );
     }
     return {

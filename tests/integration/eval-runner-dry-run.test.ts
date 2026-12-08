@@ -25,7 +25,7 @@ function runArtifact(request: CaseExecutionRequest): Record<string, unknown> {
       { name: "review", status: "completed", ms: 2 },
     ],
     config: { version: 1 },
-    diff: { files: [] },
+    diff: { baseSha: request.baseSha, headSha: request.headSha, mergeBase: request.baseSha, files: [] },
     units: [],
     contextStatus: "complete",
     contextDiagnostics: null,
@@ -68,6 +68,7 @@ describe("eval runner dry-run integration", () => {
         runId: "run-e2e",
         selection: { caseIds: [CASE_ID] },
         env: { [API_KEY_ENV]: "sk-test", [TRAINING_OPT_IN_ENV]: "true" },
+        allowLive: true,
         deps: {
           executeCase: async (request) => {
             requests.push(request);
