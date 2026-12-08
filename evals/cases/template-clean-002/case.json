@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "template-clean-002",
+  "kind": "clean",
+  "language": "typescript",
+  "fixture": { "baseDir": "base", "headDir": "head" },
+  "provenance": {
+    "kind": "authored",
+    "license": "MIT",
+    "note": "Scaffolding template for the P8-01 contract. Not corpus data; expected label is pending independent gold review."
+  },
+  "expected": [],
+  "goldReview": { "status": "pending", "reviewCount": 0 }
+}

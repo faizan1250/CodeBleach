@@ -15,9 +15,10 @@
   "license": "MIT",
   "scripts": {
     "check": "bun run typecheck && bun test",
-    "format": "biome format --write src tests scripts",
-    "format:check": "biome format src tests scripts",
-    "lint": "biome lint src tests scripts",
+    "evals:validate": "bun evals/validate.ts",
+    "format": "biome format --write src tests scripts evals",
+    "format:check": "biome format src tests scripts evals",
+    "lint": "biome lint src tests scripts evals",
     "review": "bun run src/cli/index.ts review",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
