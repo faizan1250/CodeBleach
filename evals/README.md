@@ -71,7 +71,9 @@ prompt, provider, review engine, or validator.
 - `live` is default-off and operator-gated. Without `OPENCODE_API_KEY` and
   exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`, every selected case is
   recorded as `pending` and nothing executes. The production provider is
-  called for every review unit; `--dry-run` only prevents publishing.
+  called for every review unit; `--dry-run` only prevents publishing. Bun
+  itself loads `.env`, so run `bun --no-env-file evals/run.ts live ...` when
+  you intend to verify the pending path without operator credentials.
 - A full run requires `suiteReady: true`; otherwise it is `ineligible`.
   `--case <id>` (repeatable) or `--max-cases <n>` selects a diagnostic subset.
   Subsets set `partialCorpus: true` and are permanently ineligible for
