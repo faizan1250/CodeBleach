@@ -56,6 +56,32 @@ describe("runProcess failures", () => {
     expect(details?.reason).toBe("exit");
   });
 
+  test("returns captured streams on failure only when requested", async () => {
+    const error = await runProcess({
+      cmd: [
+        BUN,
+        "-e",
+        "process.stdout.write('out-before-fail');process.stderr.write('err-before-fail');process.exit(2);",
+      ],
+      includeFailureOutput: true,
+    }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    const { details } = failureOf(error);
+    expect(new TextDecoder().decode(details?.stdout)).toBe("out-before-fail");
+    expect(new TextDecoder().decode(details?.stderr)).toBe("err-before-fail");
+
+    const withoutOutput = await runProcess({
+      cmd: [BUN, "-e", "process.stderr.write('quiet');process.exit(2);"],
+    }).then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(failureOf(withoutOutput).details?.stdout).toBeUndefined();
+    expect(failureOf(withoutOutput).details?.stderr).toBeUndefined();
+  });
+
   test("fails a missing executable as GIT_FAILED with cause", async () => {
     const error = await runProcess({ cmd: ["codebleach-no-such-binary-xyz"] }).then(
       () => null,
@@ -182,6 +208,28 @@ describe("runProcess output caps", () => {
 });
 
 describe("runProcess environment", () => {
+  test("inheritEnv false forwards only the supplied env", async () => {
+    const ambientName = "codebleach_spawn_ambient";
+    const saved = process.env[ambientName];
+    process.env[ambientName] = "ambient-leak";
+    try {
+      const script =
+        "process.stdout.write(JSON.stringify({probe:process.env.codebleach_spawn_explicit ?? null,ambient:process.env.codebleach_spawn_ambient ?? null}))";
+      const result = await runProcess({
+        cmd: [BUN, "-e", script],
+        env: { codebleach_spawn_explicit: "explicit" },
+        inheritEnv: false,
+      });
+      expect(JSON.parse(new TextDecoder().decode(result.stdout))).toEqual({
+        probe: "explicit",
+        ambient: null,
+      });
+    } finally {
+      if (saved === undefined) delete process.env[ambientName];
+      else process.env[ambientName] = saved;
+    }
+  });
+
   test("scrubs git redirection vars and sets GIT_OPTIONAL_LOCKS=0", async () => {
     const vars = [
       "GIT_DIR",

@@ -594,3 +594,23 @@ separately-tested compatibility fixes.
 - No runtime or workflow behavior changes in P8-00.
 - Main baseline, Phase 7 status, and every pending acceptance item are
   recorded without claiming an unrun live evaluation.
+
+## Addendum 2026-12-08 — `--allow-live` defense in depth
+
+P8-02 adds an explicit `--allow-live` flag to the `live` mode. It is additive
+to D5 and relaxes nothing: a live run now requires the flag, a non-empty
+`OPENCODE_API_KEY`, and exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`.
+Missing any of these records every selected case as `pending` /
+`operator_gate_missing` and exits 3 before fixture materialization, so no
+provider request is made even when the environment values are present. A full
+run additionally requires `suiteReady: true`; a not-ready corpus is
+`ineligible` / `suite_not_ready`, not `pending`.
+
+Reason: Bun auto-loads a repo-root `.env` into `process.env` by default. That
+is Bun behavior, not runner code, so an operator who clears shell variables
+can still open an env-only gate from an untracked `.env`. `--allow-live` is
+defense in depth against that accident, not a replacement for the key and
+consent gate. `bun --no-env-file evals/run.ts live ...` remains the way to
+verify the pending path on a machine whose `.env` holds credentials. The rest
+of D5, including the child allowlist, `--no-env-file`, `--dry-run`, timeouts,
+output caps, and artifact completion rules, is unchanged.

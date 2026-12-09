@@ -2,8 +2,8 @@
 
 Offline, committed fixtures for Phase 8 primary-review evaluation. The
 normative contract is [ADR 0047](../docs/adr/0047-phase8-evaluation-baseline-cache.md)
-(D2–D4). This directory contains the schema, validator, safe fixture
-materializer, and scaffolding only.
+(D2–D5). This directory contains the schema, validator, safe fixture
+materializer, production-path runner, and scaffolding only.
 
 ## Corpus status: PENDING (owner-gated)
 
@@ -29,6 +29,7 @@ evals/
   types.ts               # Zod schemas + constants + pure JSON parsers
   canonical.ts           # canonical JSON, SHA-256, fixture content hash
   fixture-repo.ts        # bounded fixture reader + deterministic materializer
+  run.ts                 # validate/test-fixtures/live runner
   validate.ts            # offline corpus validation CLI
   cases/<case-id>/
     case.json
@@ -43,12 +44,65 @@ evals/
 ```bash
 bun run evals:validate
 bun evals/validate.ts --root evals
+bun evals/run.ts test-fixtures
+bun evals/run.ts live --allow-live --case template-synthetic-001
+bun evals/run.ts live --allow-live --max-cases 2 --out evals/reports/diagnostic
 ```
 
 `validate` is filesystem-only: no provider, network, secrets, Git
 materialization, or fixture execution. It prints a JSON report on stdout and
 diagnostics on stderr. Exit code is `1` for any structural issue and `0` for a
 structurally valid corpus, even when `suiteReady` is `false`.
+
+## Runner
+
+`evals/run.ts` orchestrates the production CLI; it never reimplements the
+prompt, provider, review engine, or validator.
+
+- `validate` delegates to `evals/validate.ts`.
+- `test-fixtures` runs the deterministic offline eval tests (fixture builder,
+  runner, and any scorer tests present). No key, network, or live model.
+- `live` materializes each selected fixture, then spawns
+  `bun src/cli/index.ts review --base <sha> --head <sha> --repo <temp>
+  --out <case-dir> --dry-run`. It never passes `--no-llm`,
+  `--convention-advisory`, or a publishing mode; `--no-env-file` stops Bun from
+  re-adding `.env` values, and the child environment is an allowlist that
+  excludes `GITHUB_TOKEN` and PR identity variables.
+- `live` is default-off and requires `--allow-live`, a non-empty
+  `OPENCODE_API_KEY`, and exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`.
+  Missing any of these records every selected case as `pending` /
+  `operator_gate_missing`, executes nothing, and exits 3. Additionally, a full
+  run requires `suiteReady: true`; a not-ready corpus is `ineligible` /
+  `suite_not_ready` instead. The production provider is called for every review
+  unit once all gates pass; `--dry-run` only prevents publishing.
+- `--allow-live` is defense in depth for the parent gate. Bun itself loads the
+  repo-root `.env`, so clearing shell variables does not close the gate when
+  `.env` defines the key or consent. Run
+  `bun --no-env-file evals/run.ts live ...` when you intend to verify the
+  pending path without operator credentials; add `--allow-live` only for an
+  intentional live run.
+- A full run requires `suiteReady: true`; otherwise it is `ineligible`.
+  `--case <id>` (repeatable) or `--max-cases <n>` selects a diagnostic subset.
+  Subsets set `partialCorpus: true` and are permanently ineligible for
+  baseline comparison or update.
+- Cases run sequentially in manifest order. Per-case timeout is 20 minutes and
+  the run budget is 330 minutes (named constants); the per-case deadline bounds
+  fixture materialization and every Git call as well as the review child.
+  Timeout, cancellation, non-zero exit, missing/malformed artifact, a partial
+  review, a failed unit, or a non-null `publishResult` marks the case incomplete
+  with a stable code. CLI exit code 0 alone is never sufficient.
+- Output is written under `evals/reports/<run-id>/` (git-ignored), never into
+  the fixture. Layout: `report.json`, `report.md`,
+  `cases/<case-id>/run.json`, `case-result.json`, `stdout.log`, `stderr.log`.
+  Captured child output is written to the logs on success and failure paths,
+  capped at 4 MiB per stream. `run.json` is sensitive local data;
+  `case-result.json` and the aggregate report contain no findings, source,
+  prompts, or secrets.
+- Temporary fixture repositories are removed in `finally` on success and
+  failure paths. Ctrl-C aborts the in-flight child and records remaining cases
+  as not run.
+- Exit codes: `0` selected cases complete, `1` incomplete/failed or structurally
+  invalid, `2` usage, `3` ineligible/pending (operator gate or suite not ready).
 
 ## `manifest.json`
 
