@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "suiteId": "primary-v1",
+  "status": "pending",
+  "reason": "Template only. No approved primary-v1 baseline exists; a full live evaluation and owner review are required before any metric values may be recorded."
+}

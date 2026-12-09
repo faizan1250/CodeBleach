@@ -6,6 +6,7 @@ import { z } from "zod";
 export const EVAL_SCHEMA_VERSION = 1 as const;
 export const EVAL_SUITE_ID = "primary-v1" as const;
 export const CASE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{2,63}$/;
+export const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const MAX_EXPECTED_LINE_TOLERANCE = 10;
 export const MAX_PROVENANCE_TEXT_CHARS = 500;
 

@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { runProcess } from "../src/utils/spawn.ts";
-import { fixtureContentHash, sha256Hex, type FixtureFileDigest } from "./canonical.ts";
+import { compareText, fixtureContentHash, sha256Hex, type FixtureFileDigest } from "./canonical.ts";
 import { FIXTURE_LIMITS, isSafeRepositoryPath, type EvalIssue, type EvalIssueCode, type ParseResult } from "./types.ts";
 
 // ADR 0047 D3: fixtures are untrusted data. Reads stay bounded, only regular
@@ -57,10 +57,6 @@ export type FixtureResult<T> = ParseResult<T>;
 
 function issue(code: EvalIssueCode, path: string, message: string): EvalIssue {
   return { code, path, message };
-}
-
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function errorMessage(error: unknown): string {

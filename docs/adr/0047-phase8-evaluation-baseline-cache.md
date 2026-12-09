@@ -614,3 +614,44 @@ consent gate. `bun --no-env-file evals/run.ts live ...` remains the way to
 verify the pending path on a machine whose `.env` holds credentials. The rest
 of D5, including the child allowlist, `--no-env-file`, `--dry-run`, timeouts,
 output caps, and artifact completion rules, is unchanged.
+
+## Addendum 2026-12-09 — baseline resolved-config summary, update guard, and snapshot semantics
+
+P8-04 records the D7 "relevant non-secret resolved config values" as
+`identity.resolvedConfig`, an allowlisted projection of the resolved config:
+review enablement and category flags, severity/confidence thresholds, max
+findings/changed lines/file size, context and LLM timeouts/token caps/retries,
+repository language, and rule/path-override/ignore counts. Rule prose,
+ignore/path globs, filesystem paths, credentials, tokens, and any other free
+text are never copied into a report or baseline. `configHash` remains the
+gating identity; the summary is descriptive evidence and adds no second gate.
+Score reports produced before this addendum omit the field, which parses as
+`null`; `update` refuses such a report with `identity_incomplete`.
+
+`update` refuses to run when `CI` is set to a truthy value (unset, `0`, and
+`false` are not CI). There is no override flag: the owner unset `CI` for the
+local write. This makes the D7 "may run only locally" rule mechanical rather
+than procedural.
+
+`update` records the measured state for delta tracking even when accepted
+bug-case precision is below 0.80. It never implies a pass: `compare` against
+the same snapshot still fails gate 3 with `precision_floor_unmet`. An approved
+baseline is a snapshot, not a quality endorsement; only a full gate pass exits
+`0`.
+
+## Addendum 2026-12-09 — resolved-config enums and update refusal mapping
+
+`identity.resolvedConfig.severityThreshold` and `.language` are pinned to the
+config enums (`SeveritySchema`, `LANGUAGES`, the latter mirroring
+`supportedLanguages`) instead of bounded strings, so the "no free text" rule is
+structural for both reports and baselines.
+
+`update` collects every refusal reason before returning, never stops at the
+first, and validates the assembled baseline with `safeParse` instead of
+throwing; a schema violation surfaces as a `baseline_invalid_schema` refusal.
+Refusals exit `3` for ineligible evidence (`suite_not_ready`,
+`candidate_partial`, `candidate_empty`, `candidate_incomplete`,
+`candidate_stale_corpus`, `gold_pending`) and `1` for a defective report or
+approval (`identity_incomplete`, `metrics_incomplete`,
+`scorer_version_mismatch`, `approval_incomplete`, `baseline_invalid_schema`);
+mixed reasons exit `3`. Usage/IO errors and the `CI` refusal exit `2`.
