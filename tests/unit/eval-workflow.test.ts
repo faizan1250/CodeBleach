@@ -64,6 +64,9 @@ describe("p8-05 eval workflow", () => {
     expect(on).not.toContain("push:");
     expect(on).not.toContain("pull_request:");
     expect(on).not.toContain("schedule:");
+    expect(on).not.toContain("workflow_call:");
+    expect(on).not.toContain("repository_dispatch:");
+    expect(on).not.toContain("merge_group:");
     expect(text).not.toContain("pull_request_target");
     expect(text).not.toContain("github.event.pull_request");
   });
@@ -77,20 +80,24 @@ describe("p8-05 eval workflow", () => {
     expect(on).toContain("default: false");
   });
 
-  test("runs only on a main dispatch", async () => {
+  test("guards the eval job on a main dispatch", async () => {
     const text = await workflow();
-    expect(text).toContain("if: github.ref == 'refs/heads/main'");
-    expect(text).not.toMatch(/github\.ref\s*!=\s*'refs\/heads\/main'/);
-    const guardAt = text.indexOf("if: github.ref == 'refs/heads/main'");
+    // Job-level keys sit at 4 spaces; a step-level guard would be deeper.
+    const jobGuard = "\n    if: github.ref == 'refs/heads/main'\n";
+    const guardAt = text.indexOf(jobGuard);
     expect(guardAt).toBeGreaterThan(-1);
-    expect(guardAt).toBeLessThan(text.indexOf("actions/checkout@"));
-    expect(guardAt).toBeLessThan(text.indexOf("steps.consent.outputs.enabled"));
+    expect(text.match(/if: github\.ref == 'refs\/heads\/main'/g)).toHaveLength(1);
+    expect(guardAt).toBeLessThan(text.indexOf("\n    steps:"));
+    expect(text).not.toMatch(/github\.ref\s*!=\s*'refs\/heads\/main'/);
   });
 
   test("keeps read-only permissions", async () => {
     const text = await workflow();
     const block = section(text, "\npermissions:\n", "\nconcurrency:");
     expect(block).toContain("contents: read");
+    // A job-level permissions block would override the workflow-level one.
+    expect(text.match(/^[ \t]*permissions:/gm)).toHaveLength(1);
+    expect(text).not.toMatch(/^[ \t]+permissions:/m);
     for (const scope of [
       "contents: write",
       "pull-requests:",
@@ -220,8 +227,13 @@ describe("p8-05 eval workflow", () => {
     expect(upload).not.toContain("case-result.json");
     expect(upload).not.toContain("cases/");
     expect(upload).toContain("retention-days: 7");
-    expect(upload).toContain("if-no-files-found: warn");
+    expect(upload).toContain("if-no-files-found: error");
     expect(upload).toContain(ENABLED);
+  });
+
+  test("makes the artifact name unique per workflow attempt", async () => {
+    const upload = stepBlock(await workflow(), "Upload aggregate report");
+    expect(upload).toContain(`name: codebleach-eval-${expr("github.run_id")}-${expr("github.run_attempt")}`);
   });
 
   test("bounds runtime, concurrency, and checkout history", async () => {

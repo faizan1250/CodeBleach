@@ -104,14 +104,16 @@ jobs:
           bun --no-env-file evals/run.ts live --allow-live --run-id "$RUN_ID"
       # Aggregate-only artifact: report.json and report.md are allowlisted
       # summaries. Per-case run.json (findings, evidence, source excerpts) and
-      # case-result.json sidecars stay local and are never uploaded.
+      # case-result.json sidecars stay local and are never uploaded. The run
+      # attempt belongs in the name: v4+ artifact names are immutable per run,
+      # so a Re-run (same run_id) would otherwise fail the upload with 409.
       - name: Upload aggregate report
         if: always() && steps.consent.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: codebleach-eval-${{ github.run_id }}
+          name: codebleach-eval-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             evals/reports/${{ env.RUN_ID }}/report.json
             evals/reports/${{ env.RUN_ID }}/report.md
           retention-days: 7
-          if-no-files-found: warn
+          if-no-files-found: error
