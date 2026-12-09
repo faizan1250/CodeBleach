@@ -2,8 +2,10 @@
 
 Offline, committed fixtures for Phase 8 primary-review evaluation. The
 normative contract is [ADR 0047](../docs/adr/0047-phase8-evaluation-baseline-cache.md)
-(D2–D5). This directory contains the schema, validator, safe fixture
-materializer, production-path runner, and scaffolding only.
+(D2–D7). This directory contains the case contract and validator, the safe
+fixture materializer, the production-path runner, the deterministic scorer, and
+the baseline gate. Empirical corpus data and an approved baseline remain
+owner-gated.
 
 ## Corpus status: PENDING (owner-gated)
 
@@ -33,6 +35,9 @@ evals/
   validate.ts            # offline corpus validation CLI
   score.ts               # pure matcher, metrics, JSON/Markdown rendering
   report.ts              # score report IO boundary (score.json/score.md)
+  baseline.ts            # baseline schema, comparison, gates, update CLI
+  baselines/
+    baseline.pending.json # template only; the active baseline is primary-v1.json
   cases/<case-id>/
     case.json
     base/                # repository-relative snapshot before the change
@@ -49,6 +54,9 @@ bun evals/validate.ts --root evals
 bun evals/run.ts test-fixtures
 bun evals/run.ts live --allow-live --case template-synthetic-001
 bun evals/run.ts live --allow-live --max-cases 2 --out evals/reports/diagnostic
+bun evals/baseline.ts compare --report evals/reports/<run-id>/score.json
+bun evals/baseline.ts update --report evals/reports/<run-id>/score.json \
+  --reviewed-by "<name>" --notes "<review note>"
 ```
 
 `validate` is filesystem-only: no provider, network, secrets, Git
@@ -110,8 +118,8 @@ prompt, provider, review engine, or validator.
 
 `evals/score.ts` is pure: no filesystem, clock, provider, or random source. It
 consumes recorded `run.json` artifacts, expected defects, case status, and
-durations. `evals/report.ts` is the only file-writing boundary; it writes
-`score.json` (canonical JSON) and `score.md`.
+durations. `evals/report.ts` is the scorer's only file-writing boundary; it
+writes `score.json` (canonical JSON) and `score.md`.
 
 - Raw population = `run.json.findings`; accepted = `run.json.validated`
   entries that pass `isAcceptedFinding`. Status alone is never enough.
@@ -142,6 +150,48 @@ durations. `evals/report.ts` is the only file-writing boundary; it writes
   zero-raw-findings gate.
 - Reports carry `reportSchemaVersion: 1` and `scorerVersion: 1`. Re-scoring
   identical inputs is byte-identical except the injected `generatedAt`.
+
+## Baseline and regression gates
+
+`evals/baseline.ts` implements the ADR 0047 D7 baseline contract. It never
+creates a baseline from scripted or fabricated output.
+
+- The only baseline consumed by comparison is
+  `evals/baselines/primary-v1.json`. It is either `status: "pending"`
+  (`schemaVersion`, `suiteId`, `status`, and `reason` only; **no metric
+  values**) or `status: "approved"`.
+- `evals/baselines/baseline.pending.json` is a template, not the active
+  baseline. A missing `primary-v1.json` is `baseline_missing`; both a missing
+  file and a pending stub produce `baseline_pending`, never a pass.
+- An approved baseline records the full-corpus identity tuple (corpus hash,
+  sorted case IDs, provider, model, prompt version/hash, config hash,
+  raw-output schema version, scorer version), bug-case raw/accepted metrics,
+  per-category metrics, clean metrics, usage/cost/latency, `generatedAt`, the
+  source run ID, CodeBleach commit provenance, and human approval notes.
+- Schema validation is strict: unknown keys, unsupported versions, inconsistent
+  confusion counts or derived rates, unsorted case IDs/categories,
+  `suiteReady: false`, partial corpora, and metric values in a pending stub are
+  rejected.
+- Comparison requires an approved baseline plus a full, complete candidate run
+  over the same corpus hash, case ID set, and identity tuple. Partial or
+  incomplete candidates are `ineligible`; corpus or identity drift is
+  `materially_changed`; neither is a pass.
+- Gate order: complete coverage, zero raw findings on every clean case,
+  accepted bug-case precision >= 0.80 (exact 4/5 fraction; `null` fails), then
+  accepted bug-case precision no lower than the baseline (cross-multiplied
+  fractions, not floating point). Only `pass` exits `0`; a gate failure exits
+  `1`; missing/pending baselines, ineligible candidates, and materially changed
+  inputs exit `3`; usage/IO errors exit `2`.
+- Supporting deltas cover raw/accepted precision and recall, duplicate rate,
+  clean raw findings, tokens, cost, wall-clock p50/p95, and per-category
+  accepted precision/recall. They are reported alongside the gates and never
+  override a precision regression.
+
+`update` is explicit and local. It refuses subsets, incomplete coverage,
+pending gold review, a stale corpus, incomplete identity, or missing headline
+metrics; it writes atomically and never commits, pushes, opens a PR, or runs in
+CI. The owner reviews the written `evals/baselines/primary-v1.json` and commits
+it in a human-reviewed PR.
 
 ## `manifest.json`
 
