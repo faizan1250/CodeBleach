@@ -31,6 +31,8 @@ evals/
   fixture-repo.ts        # bounded fixture reader + deterministic materializer
   run.ts                 # validate/test-fixtures/live runner
   validate.ts            # offline corpus validation CLI
+  score.ts               # pure matcher, metrics, JSON/Markdown rendering
+  report.ts              # score report IO boundary (score.json/score.md)
   cases/<case-id>/
     case.json
     base/                # repository-relative snapshot before the change
@@ -103,6 +105,43 @@ prompt, provider, review engine, or validator.
   as not run.
 - Exit codes: `0` selected cases complete, `1` incomplete/failed or structurally
   invalid, `2` usage, `3` ineligible/pending (operator gate or suite not ready).
+
+## Scorer
+
+`evals/score.ts` is pure: no filesystem, clock, provider, or random source. It
+consumes recorded `run.json` artifacts, expected defects, case status, and
+durations. `evals/report.ts` is the only file-writing boundary; it writes
+`score.json` (canonical JSON) and `score.md`.
+
+- Raw population = `run.json.findings`; accepted = `run.json.validated`
+  entries that pass `isAcceptedFinding`. Status alone is never enough.
+- Matching is one-to-one **maximum-cardinality** bipartite matching, not
+  greedy. Path and category must match exactly and the line must be within
+  `lineTolerance`. Ties minimize total absolute line distance, then choose the
+  lexicographically smallest sequence of matched prediction indices in expected
+  order: at each sequence position, the smallest index that still admits an
+  optimal completion wins.
+- `TP/FP/FN`; an unmatched prediction inside a matched expected defect's window
+  is a duplicate FP and stays in FP. Precision `TP/(TP+FP)`, recall
+  `TP/(TP+FN)`, F1. Undefined denominators are `null`, never zero. Duplicate
+  rate is `duplicates/(TP+FP)`.
+- Headline metrics use bug-kind cases. Clean controls (all and adjudicated) and
+  all-case metrics are reported separately and never replace the headline.
+- Latency is nearest-rank: p50 `ceil(0.50*n)`, p95 `ceil(0.95*n)`, 1-based,
+  `null` on empty. Wall clock is never replaced by stage sums.
+- Usage, latency, and cache aggregates cover **scored cases only** (status
+  `complete` and a readable artifact). A readable artifact for a non-complete
+  case is still excluded; its tokens, cost, and duration do not enter the
+  report. Baseline gates require all cases complete, so this never weakens a
+  comparison.
+- Token and cost totals sum known cases only and stay `null` when unknown. A
+  total cost requires every case with at least one provider request to report
+  a known cost.
+- Clean metrics count malformed/unparseable `findings` entries as raw findings;
+  a clean case whose findings all fail to parse still fails the
+  zero-raw-findings gate.
+- Reports carry `reportSchemaVersion: 1` and `scorerVersion: 1`. Re-scoring
+  identical inputs is byte-identical except the injected `generatedAt`.
 
 ## `manifest.json`
 
