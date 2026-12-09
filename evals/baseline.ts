@@ -1,22 +1,24 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { canonicalJson } from "./canonical.ts";
+import { canonicalJson, compareText } from "./canonical.ts";
 import {
   type CategoryMetrics,
   type CleanMetrics,
   type PopulationMetrics,
+  type ResolvedConfigSummary,
   SCORE_REPORT_SCHEMA_VERSION,
   SCORER_VERSION,
 } from "./score.ts";
-import { CASE_ID_PATTERN, EVAL_SUITE_ID, PRIMARY_CATEGORIES, type PrimaryCategory } from "./types.ts";
+import { CASE_ID_PATTERN, EVAL_SUITE_ID, PRIMARY_CATEGORIES, type PrimaryCategory, RUN_ID_PATTERN } from "./types.ts";
 import { validateCorpus } from "./validate.ts";
 
-// ADR 0047 D7: baseline schema 1, fixed 0.80 accepted-precision floor, exact
-// fraction comparisons, and a distinct non-pass exit for pending/ineligible.
+// ADR 0047 D7: baseline schema 1, exact 4/5 accepted-precision floor,
+// cross-multiplied comparisons, and a distinct non-pass exit for pending/ineligible.
 export const BASELINE_SCHEMA_VERSION = 1 as const;
-export const BASELINE_PRECISION_FLOOR = 0.8 as const;
+/** Single source for the floor; the gate cross-multiplies the exact fraction. */
+export const BASELINE_PRECISION_FLOOR = { numerator: 4, denominator: 5 } as const;
 export const BASELINE_EXIT_CODES = {
   pass: 0,
   fail: 1,
@@ -24,10 +26,7 @@ export const BASELINE_EXIT_CODES = {
   notEvaluated: 3,
 } as const;
 
-const PRECISION_FLOOR_NUMERATOR = 4;
-const PRECISION_FLOOR_DENOMINATOR = 5;
 const BASELINE_FILENAME = "primary-v1.json";
-const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 
@@ -191,6 +190,7 @@ export interface BaselineCandidateReport {
     readonly configHash: string | null;
     readonly rawOutputSchemaVersion: number | null;
     readonly scorerVersion: number;
+    readonly resolvedConfig: ResolvedConfigSummary | null;
   };
   readonly caseCounts: {
     readonly total: number;
@@ -267,10 +267,6 @@ export type BaselineBuildResult =
   | { readonly ok: true; readonly value: ApprovedBaseline }
   | { readonly ok: false; readonly reasons: readonly BaselineReason[] };
 
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -289,12 +285,11 @@ function sameRate(actual: number | null, expected: number | null): boolean {
   return Math.abs(actual - expected) <= 1e-9;
 }
 
-function pushIssue(
-  issues: { push(issue: { code: "custom"; message: string; input: unknown; path?: PropertyKey[] }): void },
-  message: string,
-  input: unknown,
-  path?: PropertyKey[],
-): void {
+interface IssueSink {
+  push(issue: { code: "custom"; message: string; input: unknown; path?: PropertyKey[] }): void;
+}
+
+function pushIssue(issues: IssueSink, message: string, input: unknown, path?: PropertyKey[]): void {
   issues.push(path === undefined ? { code: "custom", message, input } : { code: "custom", message, input, path });
 }
 
@@ -343,6 +338,29 @@ const PopulationMetricsSchema = z
     }
   });
 
+interface CategoryRateFields {
+  readonly truePositives: number;
+  readonly falsePositives: number;
+  readonly falseNegatives: number;
+  readonly precision: number | null;
+  readonly recall: number | null;
+  readonly f1: number | null;
+}
+
+function checkCategoryRates(value: CategoryRateFields, issues: IssueSink): void {
+  const precision = ratioOrNull(value.truePositives, value.truePositives + value.falsePositives);
+  const recall = ratioOrNull(value.truePositives, value.truePositives + value.falseNegatives);
+  if (!sameRate(value.precision, precision)) {
+    pushIssue(issues, "precision does not match the category counts", value.precision, ["precision"]);
+  }
+  if (!sameRate(value.recall, recall)) {
+    pushIssue(issues, "recall does not match the category counts", value.recall, ["recall"]);
+  }
+  if (!sameRate(value.f1, averageF1OrNull(precision, recall))) {
+    pushIssue(issues, "f1 does not match precision and recall", value.f1, ["f1"]);
+  }
+}
+
 const CategoryMetricsSchema = z
   .strictObject({
     category: z.enum(PRIMARY_CATEGORIES),
@@ -353,20 +371,33 @@ const CategoryMetricsSchema = z
     recall: NullableRate,
     f1: NullableRate,
   })
-  .check((ctx) => {
-    const value = ctx.value;
-    const precision = ratioOrNull(value.truePositives, value.truePositives + value.falsePositives);
-    const recall = ratioOrNull(value.truePositives, value.truePositives + value.falseNegatives);
-    if (!sameRate(value.precision, precision)) {
-      pushIssue(ctx.issues, "precision does not match the category counts", value.precision, ["precision"]);
+  .check((ctx) => checkCategoryRates(ctx.value, ctx.issues));
+
+// Candidate reports are produced by the production scorer, which emits a row
+// for every production CategorySchema value (including `convention`). Baseline
+// projection drops non-primary rows later; the candidate parse must not fail.
+const CandidateCategoryMetricsSchema = z
+  .strictObject({
+    category: z.string().min(1).max(100),
+    truePositives: NonNegativeInteger,
+    falsePositives: NonNegativeInteger,
+    falseNegatives: NonNegativeInteger,
+    precision: NullableRate,
+    recall: NullableRate,
+    f1: NullableRate,
+  })
+  .check((ctx) => checkCategoryRates(ctx.value, ctx.issues));
+
+function checkSortedCategories(entries: readonly { readonly category: string }[], issues: IssueSink): void {
+  for (let index = 1; index < entries.length; index += 1) {
+    const previous = entries[index - 1];
+    const current = entries[index];
+    if (previous === undefined || current === undefined) continue;
+    if (current.category <= previous.category) {
+      pushIssue(issues, "category rows must be unique and sorted by category", current.category, [index, "category"]);
     }
-    if (!sameRate(value.recall, recall)) {
-      pushIssue(ctx.issues, "recall does not match the category counts", value.recall, ["recall"]);
-    }
-    if (!sameRate(value.f1, averageF1OrNull(precision, recall))) {
-      pushIssue(ctx.issues, "f1 does not match precision and recall", value.f1, ["f1"]);
-    }
-  });
+  }
+}
 
 const CleanMetricsSchema = z
   .strictObject({
@@ -435,21 +466,8 @@ const CategoriesSchema = z
     accepted: z.array(CategoryMetricsSchema),
   })
   .check((ctx) => {
-    for (const population of ["raw", "accepted"] as const) {
-      const entries = ctx.value[population];
-      for (let index = 1; index < entries.length; index += 1) {
-        const previous = entries[index - 1];
-        const current = entries[index];
-        if (previous === undefined || current === undefined) continue;
-        if (current.category <= previous.category) {
-          pushIssue(ctx.issues, "category rows must be unique and sorted by category", current.category, [
-            population,
-            index,
-            "category",
-          ]);
-        }
-      }
-    }
+    checkSortedCategories(ctx.value.raw, ctx.issues);
+    checkSortedCategories(ctx.value.accepted, ctx.issues);
   });
 
 const UsageSchema = z.strictObject({
@@ -503,6 +521,38 @@ const LatencySchema = z
     }
   });
 
+// ADR 0047 D7 addendum 2026-12-09: allowlisted, non-secret resolved config
+// values recorded beside configHash. Rule prose, globs, paths, and credentials
+// never enter this shape.
+const ResolvedConfigSummarySchema = z.strictObject({
+  reviewEnabled: z.boolean(),
+  categories: z.strictObject({
+    bugs: z.boolean(),
+    security: z.boolean(),
+    performance: z.boolean(),
+    concurrency: z.boolean(),
+  }),
+  severityThreshold: z.string().min(1).max(20),
+  confidenceThreshold: z.number().min(0).max(1),
+  maxFindings: z.number().int().positive(),
+  maxChangedLinesPerFile: z.number().int().positive(),
+  maxFileSizeKb: z.number().int().positive(),
+  maxRunTimeMs: z.number().int().positive(),
+  maxParseTimeMs: z.number().int().positive(),
+  maxTotalParseTimeMs: z.number().int().positive(),
+  maxTokensPerUnit: z.number().int().positive(),
+  requestTimeoutMs: z.number().int().positive(),
+  maxOutputTokens: z.number().int().positive(),
+  maxRetries: z.number().int().min(0),
+  maxConcurrentRequests: z.number().int().positive(),
+  maxReviewUnitInputTokens: z.number().int().positive(),
+  reviewTimeoutMs: z.number().int().positive(),
+  language: z.string().min(1).max(20),
+  ruleCount: NonNegativeInteger,
+  pathOverrideCount: NonNegativeInteger,
+  ignorePathCount: NonNegativeInteger,
+});
+
 const IdentitySchema = z.strictObject({
   provider: z.string().min(1).max(100),
   model: z.string().min(1).max(200),
@@ -511,6 +561,7 @@ const IdentitySchema = z.strictObject({
   configHash: Sha256Schema,
   rawOutputSchemaVersion: z.number().int().min(1),
   scorerVersion: z.number().int().min(1),
+  resolvedConfig: ResolvedConfigSummarySchema,
 });
 
 const ApprovalSchema = z.strictObject({
@@ -543,30 +594,91 @@ const PendingBaselineSchema = z.strictObject({
   reason: z.string().trim().min(1).max(1000),
 });
 
-const ApprovedBaselineSchema = z.strictObject({
-  schemaVersion: z.literal(BASELINE_SCHEMA_VERSION),
-  suiteId: z.literal(EVAL_SUITE_ID),
-  status: z.literal("approved"),
-  generatedAt: z.iso.datetime(),
-  sourceRunId: z.string().regex(RUN_ID_PATTERN, "must be a run id"),
-  codebleachCommit: CommitSchema,
-  suiteReady: z.literal(true),
-  partialCorpus: z.literal(false),
-  corpusHash: Sha256Schema,
-  caseIds: CaseIdsSchema.min(1),
-  identity: IdentitySchema,
-  metrics: z.strictObject({
-    bugCases: z.strictObject({
-      raw: PopulationMetricsSchema,
-      accepted: PopulationMetricsSchema,
+const ApprovedBaselineSchema = z
+  .strictObject({
+    schemaVersion: z.literal(BASELINE_SCHEMA_VERSION),
+    suiteId: z.literal(EVAL_SUITE_ID),
+    status: z.literal("approved"),
+    generatedAt: z.iso.datetime(),
+    sourceRunId: z.string().regex(RUN_ID_PATTERN, "must be a run id"),
+    codebleachCommit: CommitSchema,
+    suiteReady: z.literal(true),
+    partialCorpus: z.literal(false),
+    corpusHash: Sha256Schema,
+    caseIds: CaseIdsSchema.min(1),
+    identity: IdentitySchema,
+    metrics: z.strictObject({
+      bugCases: z.strictObject({
+        raw: PopulationMetricsSchema,
+        accepted: PopulationMetricsSchema,
+      }),
     }),
-  }),
-  categories: CategoriesSchema,
-  clean: CleanMetricsSchema,
-  usage: UsageSchema,
-  latency: LatencySchema,
-  approval: ApprovalSchema,
-});
+    categories: CategoriesSchema,
+    clean: CleanMetricsSchema,
+    usage: UsageSchema,
+    latency: LatencySchema,
+    approval: ApprovalSchema,
+  })
+  .check((ctx) => {
+    const value = ctx.value;
+    const bugRaw = value.metrics.bugCases.raw;
+    const bugAccepted = value.metrics.bugCases.accepted;
+    if (bugRaw.caseCount !== bugAccepted.caseCount) {
+      pushIssue(ctx.issues, "raw and accepted bug populations must score the same cases", bugRaw.caseCount, [
+        "metrics",
+        "bugCases",
+      ]);
+    }
+    if (bugRaw.expected !== bugAccepted.expected) {
+      pushIssue(ctx.issues, "raw and accepted bug populations must share the expected defect count", bugRaw.expected, [
+        "metrics",
+        "bugCases",
+      ]);
+    }
+    if (value.caseIds.length !== bugRaw.caseCount + value.clean.caseCount) {
+      pushIssue(ctx.issues, "caseIds length must equal bug-case count plus clean-case count", value.caseIds.length, [
+        "caseIds",
+      ]);
+    }
+    for (const population of ["raw", "accepted"] as const) {
+      const metrics = value.metrics.bugCases[population];
+      let truePositives = 0;
+      let falsePositives = 0;
+      let falseNegatives = 0;
+      for (const row of value.categories[population]) {
+        truePositives += row.truePositives;
+        falsePositives += row.falsePositives;
+        falseNegatives += row.falseNegatives;
+      }
+      if (truePositives !== metrics.truePositives || falseNegatives !== metrics.falseNegatives) {
+        pushIssue(
+          ctx.issues,
+          "category TP/FN totals must match the headline confusion counts",
+          value.categories[population],
+          ["categories", population],
+        );
+      }
+      // Non-primary rows (for example `convention`) are projected out because
+      // expected categories are primary-only, so they can only remove FPs.
+      if (falsePositives > metrics.falsePositives) {
+        pushIssue(
+          ctx.issues,
+          "category falsePositives cannot exceed the headline falsePositives",
+          value.categories[population],
+          ["categories", population],
+        );
+      }
+    }
+    if (value.usage.casesWithUsage > value.caseIds.length) {
+      pushIssue(ctx.issues, "usage casesWithUsage cannot exceed the case count", value.usage.casesWithUsage, [
+        "usage",
+        "casesWithUsage",
+      ]);
+    }
+    if (value.latency.cases > value.caseIds.length) {
+      pushIssue(ctx.issues, "latency cases cannot exceed the case count", value.latency.cases, ["latency", "cases"]);
+    }
+  });
 
 export const BaselineFileSchema = z.discriminatedUnion("status", [PendingBaselineSchema, ApprovedBaselineSchema]);
 
@@ -574,108 +686,231 @@ export type PendingBaseline = z.infer<typeof PendingBaselineSchema>;
 export type ApprovedBaseline = z.infer<typeof ApprovedBaselineSchema>;
 export type BaselineFile = z.infer<typeof BaselineFileSchema>;
 
-const CandidateReportSchema = z.looseObject({
-  reportSchemaVersion: z.literal(SCORE_REPORT_SCHEMA_VERSION),
-  scorerVersion: z.number().int().min(1),
-  runId: z.string().regex(RUN_ID_PATTERN, "must be a run id"),
-  generatedAt: z.iso.datetime(),
-  codebleachCommit: CommitSchema,
-  suiteId: z.literal(EVAL_SUITE_ID),
-  corpusHash: Sha256Schema.nullable(),
-  caseIds: CaseIdsSchema,
-  partialCorpus: z.boolean(),
-  identity: z.strictObject({
-    provider: z.string().min(1).max(100).nullable(),
-    model: z.string().min(1).max(200).nullable(),
-    promptVersion: z.string().min(1).max(100).nullable(),
-    promptHash: z.string().min(1).max(200).nullable(),
-    configHash: Sha256Schema.nullable(),
-    rawOutputSchemaVersion: z.number().int().min(1).nullable(),
+const CandidateReportSchema = z
+  .looseObject({
+    reportSchemaVersion: z.literal(SCORE_REPORT_SCHEMA_VERSION),
     scorerVersion: z.number().int().min(1),
-  }),
-  caseCounts: z.looseObject({
-    total: NonNegativeInteger,
-    complete: NonNegativeInteger,
-    scored: NonNegativeInteger,
-  }),
-  incompleteCases: z.array(
-    z.strictObject({
-      caseId: z.string().min(1),
-      status: z.string().min(1),
-      code: z.string().min(1),
+    runId: z.string().regex(RUN_ID_PATTERN, "must be a run id"),
+    generatedAt: z.iso.datetime(),
+    codebleachCommit: CommitSchema,
+    suiteId: z.literal(EVAL_SUITE_ID),
+    corpusHash: Sha256Schema.nullable(),
+    caseIds: CaseIdsSchema,
+    partialCorpus: z.boolean(),
+    identity: z.strictObject({
+      provider: z.string().min(1).max(100).nullable(),
+      model: z.string().min(1).max(200).nullable(),
+      promptVersion: z.string().min(1).max(100).nullable(),
+      promptHash: z.string().min(1).max(200).nullable(),
+      configHash: Sha256Schema.nullable(),
+      rawOutputSchemaVersion: z.number().int().min(1).nullable(),
+      scorerVersion: z.number().int().min(1),
+      // Older score reports omit this; parsed as null and refused at update time.
+      resolvedConfig: ResolvedConfigSummarySchema.nullable().default(null),
     }),
-  ),
-  metrics: z.looseObject({
-    bugCases: z.strictObject({
-      raw: PopulationMetricsSchema,
-      accepted: PopulationMetricsSchema,
+    caseCounts: z.looseObject({
+      total: NonNegativeInteger,
+      complete: NonNegativeInteger,
+      scored: NonNegativeInteger,
     }),
-  }),
-  categories: z.looseObject({
-    raw: z.array(CategoryMetricsSchema),
-    accepted: z.array(CategoryMetricsSchema),
-  }),
-  clean: CleanMetricsSchema,
-  usage: z.looseObject({
-    casesWithUsage: NonNegativeInteger,
-    units: z.looseObject({
-      submitted: NonNegativeInteger.nullable(),
-      reviewed: NonNegativeInteger.nullable(),
-      failed: NonNegativeInteger.nullable(),
-    }),
-    requests: NonNegativeInteger.nullable(),
-    retries: NonNegativeInteger.nullable(),
-    repairRequests: NonNegativeInteger.nullable(),
-    tokens: z.looseObject({
-      input: z.looseObject({ total: NonNegativeInteger.nullable() }),
-      output: z.looseObject({ total: NonNegativeInteger.nullable() }),
-      reasoning: z.looseObject({ total: NonNegativeInteger.nullable() }),
-      total: z.looseObject({ total: NonNegativeInteger.nullable() }),
-    }),
-    cost: z
-      .looseObject({
-        subtotalUsd: z.number().min(0).nullable(),
-        totalUsd: z.number().min(0).nullable(),
-        complete: z.boolean(),
-      })
-      .check((ctx) => {
-        if (ctx.value.complete && ctx.value.totalUsd === null) {
-          pushIssue(ctx.issues, "a complete cost total requires totalUsd", ctx.value.totalUsd, ["totalUsd"]);
-        }
-        if (!ctx.value.complete && ctx.value.totalUsd !== null) {
-          pushIssue(ctx.issues, "totalUsd requires complete cost coverage", ctx.value.totalUsd, ["totalUsd"]);
-        }
+    incompleteCases: z.array(
+      z.strictObject({
+        caseId: z.string().min(1),
+        status: z.string().min(1),
+        code: z.string().min(1),
       }),
-  }),
-  latency: z.looseObject({
-    wallClock: z
-      .strictObject({
-        cases: NonNegativeInteger,
-        p50Ms: z.number().min(0).nullable(),
-        p95Ms: z.number().min(0).nullable(),
-      })
-      .check((ctx) => {
-        if (ctx.value.cases === 0 && (ctx.value.p50Ms !== null || ctx.value.p95Ms !== null)) {
-          pushIssue(ctx.issues, "empty latency populations must report null percentiles", ctx.value.cases, ["cases"]);
-        }
-        if (ctx.value.cases > 0 && (ctx.value.p50Ms === null || ctx.value.p95Ms === null)) {
-          pushIssue(ctx.issues, "non-empty latency populations must report percentiles", ctx.value.cases, ["cases"]);
-        }
-        if (ctx.value.p50Ms !== null && ctx.value.p95Ms !== null && ctx.value.p50Ms > ctx.value.p95Ms) {
-          pushIssue(ctx.issues, "p50Ms cannot exceed p95Ms", ctx.value.p50Ms, ["p50Ms"]);
-        }
+    ),
+    metrics: z.looseObject({
+      bugCases: z.strictObject({
+        raw: PopulationMetricsSchema,
+        accepted: PopulationMetricsSchema,
       }),
-  }),
-  cases: z.array(
-    z.looseObject({
-      caseId: z.string().min(1),
-      kind: z.enum(["historical-bug", "synthetic-bug", "clean"]),
-      goldReview: z.enum(["pending", "adjudicated"]),
-      status: z.enum(["complete", "failed", "ineligible", "pending", "not-run"]),
-      scored: z.boolean(),
     }),
-  ),
-});
+    categories: z.looseObject({
+      raw: z.array(CandidateCategoryMetricsSchema).check((ctx) => checkSortedCategories(ctx.value, ctx.issues)),
+      accepted: z.array(CandidateCategoryMetricsSchema).check((ctx) => checkSortedCategories(ctx.value, ctx.issues)),
+    }),
+    clean: CleanMetricsSchema,
+    usage: z.looseObject({
+      casesWithUsage: NonNegativeInteger,
+      units: z.looseObject({
+        submitted: NonNegativeInteger.nullable(),
+        reviewed: NonNegativeInteger.nullable(),
+        failed: NonNegativeInteger.nullable(),
+      }),
+      requests: NonNegativeInteger.nullable(),
+      retries: NonNegativeInteger.nullable(),
+      repairRequests: NonNegativeInteger.nullable(),
+      tokens: z.looseObject({
+        input: z.looseObject({ total: NonNegativeInteger.nullable() }),
+        output: z.looseObject({ total: NonNegativeInteger.nullable() }),
+        reasoning: z.looseObject({ total: NonNegativeInteger.nullable() }),
+        total: z.looseObject({ total: NonNegativeInteger.nullable() }),
+      }),
+      cost: z
+        .looseObject({
+          subtotalUsd: z.number().min(0).nullable(),
+          totalUsd: z.number().min(0).nullable(),
+          complete: z.boolean(),
+        })
+        .check((ctx) => {
+          if (ctx.value.complete && ctx.value.totalUsd === null) {
+            pushIssue(ctx.issues, "a complete cost total requires totalUsd", ctx.value.totalUsd, ["totalUsd"]);
+          }
+          if (!ctx.value.complete && ctx.value.totalUsd !== null) {
+            pushIssue(ctx.issues, "totalUsd requires complete cost coverage", ctx.value.totalUsd, ["totalUsd"]);
+          }
+        }),
+    }),
+    latency: z.looseObject({
+      wallClock: z
+        .strictObject({
+          cases: NonNegativeInteger,
+          p50Ms: z.number().min(0).nullable(),
+          p95Ms: z.number().min(0).nullable(),
+        })
+        .check((ctx) => {
+          if (ctx.value.cases === 0 && (ctx.value.p50Ms !== null || ctx.value.p95Ms !== null)) {
+            pushIssue(ctx.issues, "empty latency populations must report null percentiles", ctx.value.cases, ["cases"]);
+          }
+          if (ctx.value.cases > 0 && (ctx.value.p50Ms === null || ctx.value.p95Ms === null)) {
+            pushIssue(ctx.issues, "non-empty latency populations must report percentiles", ctx.value.cases, ["cases"]);
+          }
+          if (ctx.value.p50Ms !== null && ctx.value.p95Ms !== null && ctx.value.p50Ms > ctx.value.p95Ms) {
+            pushIssue(ctx.issues, "p50Ms cannot exceed p95Ms", ctx.value.p50Ms, ["p50Ms"]);
+          }
+        }),
+    }),
+    cases: z.array(
+      z.looseObject({
+        caseId: z.string().min(1),
+        kind: z.enum(["historical-bug", "synthetic-bug", "clean"]),
+        goldReview: z.enum(["pending", "adjudicated"]),
+        status: z.enum(["complete", "failed", "ineligible", "pending", "not-run"]),
+        scored: z.boolean(),
+      }),
+    ),
+  })
+  .check((ctx) => {
+    const value = ctx.value;
+    const caseIds = new Set(value.caseIds);
+    if (value.caseCounts.total !== value.caseIds.length) {
+      pushIssue(ctx.issues, "caseCounts.total must equal caseIds length", value.caseCounts.total, [
+        "caseCounts",
+        "total",
+      ]);
+    }
+    if (value.cases.length !== value.caseIds.length) {
+      pushIssue(ctx.issues, "cases array length must equal caseIds length", value.cases.length, ["cases"]);
+    }
+    if (value.caseCounts.complete > value.caseCounts.total) {
+      pushIssue(ctx.issues, "caseCounts.complete cannot exceed total", value.caseCounts.complete, [
+        "caseCounts",
+        "complete",
+      ]);
+    }
+    if (value.caseCounts.scored > value.caseCounts.complete) {
+      pushIssue(ctx.issues, "caseCounts.scored cannot exceed complete", value.caseCounts.scored, [
+        "caseCounts",
+        "scored",
+      ]);
+    }
+    if (value.incompleteCases.length !== value.caseCounts.total - value.caseCounts.scored) {
+      pushIssue(ctx.issues, "incompleteCases must account for every unscored case", value.incompleteCases.length, [
+        "incompleteCases",
+      ]);
+    }
+    const seen = new Set<string>();
+    const caseEntries = new Map<string, { readonly status: string; readonly scored: boolean }>();
+    for (const entry of value.cases) {
+      if (seen.has(entry.caseId)) {
+        pushIssue(ctx.issues, `duplicate case entry ${entry.caseId}`, entry.caseId, ["cases"]);
+      }
+      seen.add(entry.caseId);
+      caseEntries.set(entry.caseId, entry);
+      if (!caseIds.has(entry.caseId)) {
+        pushIssue(ctx.issues, `case entry ${entry.caseId} is not listed in caseIds`, entry.caseId, ["cases"]);
+      }
+    }
+    for (const incomplete of value.incompleteCases) {
+      if (!caseIds.has(incomplete.caseId)) {
+        pushIssue(ctx.issues, `incomplete case ${incomplete.caseId} is not listed in caseIds`, incomplete.caseId, [
+          "incompleteCases",
+        ]);
+      } else if (caseEntries.get(incomplete.caseId)?.scored === true) {
+        pushIssue(ctx.issues, `incomplete case ${incomplete.caseId} is marked scored`, incomplete.caseId, [
+          "incompleteCases",
+        ]);
+      }
+    }
+    const completeCases = value.cases.filter((entry) => entry.status === "complete").length;
+    const scoredCases = value.cases.filter((entry) => entry.scored);
+    if (value.caseCounts.complete !== completeCases) {
+      pushIssue(ctx.issues, "caseCounts.complete must match the cases array", value.caseCounts.complete, [
+        "caseCounts",
+        "complete",
+      ]);
+    }
+    if (value.caseCounts.scored !== scoredCases.length) {
+      pushIssue(ctx.issues, "caseCounts.scored must match the cases array", value.caseCounts.scored, [
+        "caseCounts",
+        "scored",
+      ]);
+    }
+    const bugCases = scoredCases.filter((entry) => entry.kind !== "clean").length;
+    const cleanCases = scoredCases.filter((entry) => entry.kind === "clean").length;
+    for (const population of ["raw", "accepted"] as const) {
+      if (value.metrics.bugCases[population].caseCount !== bugCases) {
+        pushIssue(
+          ctx.issues,
+          "bug-case metric caseCount must match scored bug cases",
+          value.metrics.bugCases[population].caseCount,
+          ["metrics", "bugCases", population, "caseCount"],
+        );
+      }
+    }
+    if (value.metrics.bugCases.raw.caseCount !== value.metrics.bugCases.accepted.caseCount) {
+      pushIssue(ctx.issues, "raw and accepted bug populations must score the same cases", bugCases, [
+        "metrics",
+        "bugCases",
+      ]);
+    }
+    if (value.metrics.bugCases.raw.expected !== value.metrics.bugCases.accepted.expected) {
+      pushIssue(ctx.issues, "raw and accepted bug populations must share the expected defect count", bugCases, [
+        "metrics",
+        "bugCases",
+      ]);
+    }
+    if (value.clean.caseCount !== cleanCases) {
+      pushIssue(ctx.issues, "clean.caseCount must match scored clean cases", value.clean.caseCount, [
+        "clean",
+        "caseCount",
+      ]);
+    }
+    for (const population of ["raw", "accepted"] as const) {
+      const metrics = value.metrics.bugCases[population];
+      let truePositives = 0;
+      let falsePositives = 0;
+      let falseNegatives = 0;
+      for (const row of value.categories[population]) {
+        truePositives += row.truePositives;
+        falsePositives += row.falsePositives;
+        falseNegatives += row.falseNegatives;
+      }
+      if (
+        truePositives !== metrics.truePositives ||
+        falsePositives !== metrics.falsePositives ||
+        falseNegatives !== metrics.falseNegatives
+      ) {
+        pushIssue(
+          ctx.issues,
+          "category totals must match the headline confusion counts",
+          value.categories[population],
+          ["categories", population],
+        );
+      }
+    }
+  });
 
 export type CandidateReportParseResult =
   | { readonly ok: true; readonly value: BaselineCandidateReport }
@@ -768,13 +1003,15 @@ function formatRate(value: number | null): string {
 
 /**
  * ADR 0047 D7: accepted precision on every gold-bearing bug case must be at
- * least 0.80, compared as the exact fraction 4/5. A zero denominator is an
- * undefined precision and fails.
+ * least the exact 4/5 fraction. A zero denominator is an undefined precision
+ * and fails.
  */
 export function meetsAcceptedPrecisionFloor(metrics: PopulationMetrics): boolean {
   const denominator = metrics.truePositives + metrics.falsePositives;
   if (denominator === 0) return false;
-  return PRECISION_FLOOR_DENOMINATOR * metrics.truePositives >= PRECISION_FLOOR_NUMERATOR * denominator;
+  return (
+    BASELINE_PRECISION_FLOOR.denominator * metrics.truePositives >= BASELINE_PRECISION_FLOOR.numerator * denominator
+  );
 }
 
 /** Cross-multiplied exact-fraction comparison; zero denominators never pass. */
@@ -851,7 +1088,9 @@ function precisionFloorGate(accepted: PopulationMetrics): BaselineGate {
       ? null
       : {
           code: "precision_floor_unmet",
-          message: `accepted bug-case precision ${formatRate(accepted.precision)} is below 0.8000`,
+          message: `accepted bug-case precision ${formatRate(accepted.precision)} is below ${formatRate(
+            BASELINE_PRECISION_FLOOR.numerator / BASELINE_PRECISION_FLOOR.denominator,
+          )}`,
         },
   };
 }
@@ -1137,11 +1376,13 @@ function isPrimaryCategory(value: string): value is PrimaryCategory {
 }
 
 function projectCategories(entries: readonly CategoryMetrics[]): ApprovedBaseline["categories"]["raw"] {
-  return entries.map((entry) => {
-    if (!isPrimaryCategory(entry.category)) {
-      throw new Error(`unknown primary category ${JSON.stringify(entry.category)}`);
-    }
-    return {
+  const projected: ApprovedBaseline["categories"]["raw"][number][] = [];
+  for (const entry of entries) {
+    // Candidate reports may carry every production category (for example
+    // `convention`). Expected categories are primary-only, so a non-primary row
+    // can only have contributed FPs that remain in the headline metrics.
+    if (!isPrimaryCategory(entry.category)) continue;
+    projected.push({
       category: entry.category,
       truePositives: entry.truePositives,
       falsePositives: entry.falsePositives,
@@ -1149,8 +1390,9 @@ function projectCategories(entries: readonly CategoryMetrics[]): ApprovedBaselin
       precision: entry.precision,
       recall: entry.recall,
       f1: entry.f1,
-    };
-  });
+    });
+  }
+  return projected;
 }
 
 function projectUsage(report: BaselineCandidateReport): ApprovedBaseline["usage"] {
@@ -1181,12 +1423,24 @@ function projectUsage(report: BaselineCandidateReport): ApprovedBaseline["usage"
 /**
  * ADR 0047 D7 baseline update: explicit, local, and never committed. Refuses
  * subsets, incomplete coverage, pending gold review, stale corpora, incomplete
- * identity, and missing headline metrics.
+ * identity (including the non-secret resolved config summary), and missing
+ * headline metrics.
+ *
+ * Snapshot semantics: update records the measured state for delta tracking even
+ * when accepted precision is below 0.80. It never implies a pass; `compare`
+ * against the same snapshot still fails gate 3 with `precision_floor_unmet`.
  */
 export function buildApprovedBaseline(
   report: BaselineCandidateReport,
   approval: BaselineApprovalInput,
 ): BaselineBuildResult {
+  const resolvedConfig = report.identity.resolvedConfig;
+  if (resolvedConfig === null) {
+    return {
+      ok: false,
+      reasons: [{ code: "identity_incomplete", message: "candidate identity is incomplete for: resolvedConfig" }],
+    };
+  }
   const reasons: BaselineReason[] = [];
   if (approval.suiteReady !== true) {
     reasons.push({
@@ -1298,6 +1552,7 @@ export function buildApprovedBaseline(
       configHash: report.identity.configHash ?? "",
       rawOutputSchemaVersion: report.identity.rawOutputSchemaVersion ?? 0,
       scorerVersion: report.identity.scorerVersion,
+      resolvedConfig,
     },
     metrics: {
       bugCases: {
@@ -1330,8 +1585,14 @@ export async function writeBaselineFile(path: string, baseline: BaselineFile): P
   await mkdir(dirname(path), { recursive: true });
   const temp = `${path}.tmp.${process.pid}`;
   const serialized = `${canonicalJson(BaselineFileSchema.parse(baseline))}\n`;
-  await writeFile(temp, serialized, "utf8");
-  await rename(temp, path);
+  try {
+    await writeFile(temp, serialized, "utf8");
+    await rename(temp, path);
+  } catch (error) {
+    // Best-effort: a stale temp file must not leak metric values into a commit.
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 const USAGE = `codebleach baseline gates
@@ -1342,7 +1603,8 @@ usage:
 
 compare exits 0 only for pass, 1 for a failed gate, 3 for baseline-pending,
 ineligible, or materially changed inputs, and 2 for usage/IO errors.
-update is an explicit local write; it never commits, pushes, or opens a PR.`;
+update is an explicit local write; it never commits, pushes, or opens a PR, and
+refuses to run when CI is set.`;
 
 const COMPARE_USAGE =
   "usage: bun evals/baseline.ts compare --report <score.json> [--baseline <baseline.json>] [--root <evals-dir>]";
@@ -1452,6 +1714,11 @@ function refusalExitCode(reasons: readonly BaselineReason[]): number {
     : BASELINE_EXIT_CODES.fail;
 }
 
+function isCiEnvironment(env: Readonly<Record<string, string | undefined>>): boolean {
+  const value = env.CI;
+  return value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
+}
+
 async function runUpdateCli(args: readonly string[]): Promise<number> {
   let reportPath: string | undefined;
   let outOption: string | undefined;
@@ -1498,6 +1765,10 @@ async function runUpdateCli(args: readonly string[]): Promise<number> {
   if (reportPath === undefined || reviewedBy === undefined || notes === undefined) {
     console.error("evals baseline update: --report, --reviewed-by, and --notes are required");
     console.error(UPDATE_USAGE);
+    return BASELINE_EXIT_CODES.usage;
+  }
+  if (isCiEnvironment(process.env)) {
+    console.error("evals baseline update: refusing to run in CI; baseline updates are local and owner-reviewed");
     return BASELINE_EXIT_CODES.usage;
   }
 

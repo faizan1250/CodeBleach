@@ -1,7 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { ConfigFileSchema } from "../../src/config/schema.ts";
 import {
   BASELINE_EXIT_CODES,
   BASELINE_SCHEMA_VERSION,
@@ -14,6 +15,7 @@ import {
   type BaselineFile,
   loadBaselineFile,
   parseBaselineJson,
+  parseCandidateReportJson,
   runBaselineCli,
   writeBaselineFile,
 } from "../../evals/baseline.ts";
@@ -24,6 +26,7 @@ import {
   type ScoreCaseInput,
   type ScoreReportInput,
   renderScoreReportJson,
+  summarizeResolvedConfig,
 } from "../../evals/score.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
@@ -38,6 +41,7 @@ const IDENTITY = {
   promptHash: "prompt-hash",
   configHash: CONFIG_HASH,
   rawOutputSchemaVersion: 1,
+  resolvedConfig: summarizeResolvedConfig(ConfigFileSchema.parse({})),
 } as const;
 
 function acceptedValidated(file: string, line: number): Record<string, unknown> {
@@ -94,6 +98,25 @@ function bugCase(caseId: string, truePositives: number, falsePositives: number, 
     durationMs: 100,
     expected,
     artifact: artifact(findings, validated),
+  };
+}
+
+function bugCaseWithConventionFinding(caseId: string): ScoreCaseInput {
+  return {
+    caseId,
+    kind: "synthetic-bug",
+    goldReview: "adjudicated",
+    status: "complete",
+    code: "complete",
+    durationMs: 100,
+    expected: [{ file: "src/hit.ts", line: 10, lineTolerance: 0, category: "bug" }],
+    artifact: artifact(
+      [
+        { file: "src/hit.ts", line: 10, category: "bug" },
+        { file: "src/style.ts", line: 5, category: "convention" },
+      ],
+      [acceptedValidated("src/hit.ts", 10)],
+    ),
   };
 }
 
@@ -234,6 +257,66 @@ describe("baseline schema", () => {
     expect(parsed.ok).toBe(false);
   });
 
+  test("rejects a tampered recall", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as {
+      metrics: { bugCases: { accepted: { recall: number | null } } };
+    };
+    tampered.metrics.bugCases.accepted.recall = 0.1;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects a tampered duplicate rate", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as {
+      metrics: { bugCases: { raw: { duplicateRate: number | null } } };
+    };
+    tampered.metrics.bugCases.raw.duplicateRate = 0.5;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects tampered clean case counts", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as { clean: { rawFindingCasePercent: number | null } };
+    tampered.clean.rawFindingCasePercent = 50;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects a tampered per-category rate", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as {
+      categories: { accepted: { precision: number | null }[] };
+    };
+    const row = tampered.categories.accepted[0];
+    if (row !== undefined) row.precision = 0.5;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects latency percentiles out of order", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as { latency: { p50Ms: number | null; p95Ms: number | null } };
+    tampered.latency.p50Ms = 200;
+    tampered.latency.p95Ms = 100;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects a complete cost total without a total", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as {
+      usage: { cost: { totalUsd: number | null; complete: boolean } };
+    };
+    tampered.usage.cost.complete = true;
+    tampered.usage.cost.totalUsd = null;
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects caseIds that disagree with the recorded case counts", () => {
+    const baseline = approvedBaseline(reportFor(counts(1, 0)));
+    const tampered = JSON.parse(canonicalJson(baseline)) as { caseIds: string[] };
+    tampered.caseIds = ["case-bug"];
+    expect(parseBaselineJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
   test("loads an approved baseline file", async () => {
     const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-load-"));
     try {
@@ -272,6 +355,88 @@ describe("baseline schema", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("removes the temp file when the final rename fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-write-fail-"));
+    try {
+      const path = join(dir, "baselines", "primary-v1.json");
+      await mkdir(path, { recursive: true });
+      const baseline = approvedBaseline(reportFor(counts(1, 0)));
+      await expect(writeBaselineFile(path, baseline)).rejects.toThrow();
+      const leftovers = (await readdir(dirname(path))).filter((name) => name.includes(".tmp."));
+      expect(leftovers).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("pins the public exit codes", () => {
+    expect(BASELINE_EXIT_CODES).toEqual({ pass: 0, fail: 1, usage: 2, notEvaluated: 3 });
+  });
+});
+
+describe("baseline candidate reports", () => {
+  test("parses and gates a report with a convention raw category", () => {
+    const report = reportFor([bugCaseWithConventionFinding("case-bug"), cleanCase("case-clean")]);
+    expect(report.categories.raw.map((entry) => entry.category)).toContain("convention");
+    const parsed = parseCandidateReportJson(renderScoreReportJson(report));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const baseline = approvedBaseline(parsed.value);
+    expect(baseline.categories.raw.map((entry) => entry.category)).toEqual(["bug"]);
+    expect(compare(parsed.value, baseline).verdict).toBe("pass");
+  });
+
+  test("rejects case counts that disagree with the case list", () => {
+    const report = reportFor(counts(1, 0));
+    const tampered = JSON.parse(renderScoreReportJson(report)) as { caseCounts: { total: number } };
+    tampered.caseCounts.total = 3;
+    expect(parseCandidateReportJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects case ids that disagree with the cases array", () => {
+    const report = reportFor(counts(1, 0));
+    const tampered = JSON.parse(renderScoreReportJson(report)) as { caseIds: string[] };
+    tampered.caseIds = ["case-bug", "case-other"];
+    expect(parseCandidateReportJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("rejects category totals that disagree with the headline counts", () => {
+    const report = reportFor(counts(1, 0));
+    const tampered = JSON.parse(renderScoreReportJson(report)) as { categories: { raw: unknown[] } };
+    tampered.categories.raw = [];
+    expect(parseCandidateReportJson(JSON.stringify(tampered)).ok).toBe(false);
+  });
+
+  test("records a redacted resolved config summary in the baseline", () => {
+    const summary = summarizeResolvedConfig(
+      ConfigFileSchema.parse({
+        ignore: { paths: ["**/private/**"] },
+        rules: [{ id: "rule-1", kind: "architecture", text: "internal rule text" }],
+      }),
+    );
+    const report = reportFor(counts(1, 0), { identity: { ...IDENTITY, resolvedConfig: summary } });
+    const baseline = approvedBaseline(report);
+    expect(baseline.identity.resolvedConfig.ruleCount).toBe(1);
+    expect(baseline.identity.resolvedConfig.ignorePathCount).toBeGreaterThan(1);
+    const serialized = canonicalJson(baseline);
+    expect(serialized).not.toContain("internal rule text");
+    expect(serialized).not.toContain("private");
+  });
+
+  test("refuses a report without the resolved config summary", () => {
+    const report = reportFor(counts(1, 0), { identity: { ...IDENTITY, resolvedConfig: null } });
+    const result = buildApprovedBaseline(report, {
+      reviewedBy: "owner",
+      reviewedAt: "2026-02-01T00:00:00.000Z",
+      notes: "review",
+      suiteReady: true,
+      currentCorpusHash: report.corpusHash,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reasons.map((reason) => reason.code)).toContain("identity_incomplete");
+  });
 });
 
 describe("baseline gates", () => {
@@ -280,7 +445,7 @@ describe("baseline gates", () => {
     const baseline = approvedBaseline(report);
     const evaluation = compare(report, baseline);
     expect(evaluation.verdict).toBe("pass");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.pass);
+    expect(evaluation.exitCode).toBe(0);
     expect(evaluation.reasons).toEqual([]);
     expect(evaluation.gates.map((gate) => [gate.gate, gate.passed])).toEqual([
       ["coverage_complete", true],
@@ -293,12 +458,14 @@ describe("baseline gates", () => {
     expect(bugCategory?.acceptedPrecision).toEqual({ baseline: 0.8, candidate: 0.8, delta: 0 });
   });
 
-  test("fails accepted precision below 0.80", () => {
+  test("records a below-floor snapshot that still fails the gate", () => {
     const report = reportFor(counts(7, 3));
+    // Update records the measured snapshot for delta tracking; it never implies a pass.
     const baseline = approvedBaseline(report);
+    expect(baseline.metrics.bugCases.accepted.precision).toBe(0.7);
     const evaluation = compare(report, baseline);
     expect(evaluation.verdict).toBe("fail");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.fail);
+    expect(evaluation.exitCode).toBe(1);
     expect(evaluation.reasons.map((reason) => reason.code)).toEqual(["precision_floor_unmet"]);
   });
 
@@ -342,7 +509,7 @@ describe("baseline gates", () => {
     const report = reportFor([incomplete, cleanCase("case-clean")]);
     const evaluation = compare(report, baseline);
     expect(evaluation.verdict).toBe("ineligible");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+    expect(evaluation.exitCode).toBe(3);
     expect(evaluation.reasons.map((reason) => reason.code)).toContain("coverage_incomplete");
   });
 
@@ -379,7 +546,7 @@ describe("baseline pending and drift", () => {
     });
     expect(evaluation.verdict).toBe("baseline_pending");
     expect(evaluation.baselineStatus).toBe("missing");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+    expect(evaluation.exitCode).toBe(3);
     expect(evaluation.reasons.map((reason) => reason.code)).toEqual(["baseline_missing"]);
     expect(evaluation.deltas).toBeNull();
   });
@@ -405,7 +572,7 @@ describe("baseline pending and drift", () => {
     });
     expect(evaluation.verdict).toBe("ineligible");
     expect(evaluation.baselineStatus).toBe("invalid");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+    expect(evaluation.exitCode).toBe(3);
   });
 
   test("marks corpus hash drift as materially changed", () => {
@@ -413,7 +580,7 @@ describe("baseline pending and drift", () => {
     const report = reportFor(counts(1, 0), { corpusHash: "b".repeat(64) });
     const evaluation = compare(report, baseline, { currentCorpusHash: report.corpusHash });
     expect(evaluation.verdict).toBe("materially_changed");
-    expect(evaluation.exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+    expect(evaluation.exitCode).toBe(3);
     expect(evaluation.reasons.map((reason) => reason.code)).toEqual(["corpus_hash_mismatch"]);
     expect(evaluation.deltas).toBeNull();
   });
@@ -525,6 +692,53 @@ describe("baseline updates", () => {
     expect(result.reasons.map((reason) => reason.code)).toContain("identity_incomplete");
   });
 
+  test("refuses a stale candidate corpus", () => {
+    const report = reportFor(counts(1, 0));
+    const result = buildApprovedBaseline(report, {
+      reviewedBy: "owner",
+      reviewedAt: "2026-02-01T00:00:00.000Z",
+      notes: "review",
+      suiteReady: true,
+      currentCorpusHash: "b".repeat(64),
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reasons.map((reason) => reason.code)).toContain("candidate_stale_corpus");
+  });
+
+  test("refuses a scorer version mismatch", () => {
+    const report = reportFor(counts(1, 0));
+    const drifted: BaselineCandidateReport = {
+      ...report,
+      scorerVersion: 2,
+      identity: { ...report.identity, scorerVersion: 2 },
+    };
+    const result = buildApprovedBaseline(drifted, {
+      reviewedBy: "owner",
+      reviewedAt: "2026-02-01T00:00:00.000Z",
+      notes: "review",
+      suiteReady: true,
+      currentCorpusHash: drifted.corpusHash,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reasons.map((reason) => reason.code)).toContain("scorer_version_mismatch");
+  });
+
+  test("refuses blank approval metadata", () => {
+    const report = reportFor(counts(1, 0));
+    const result = buildApprovedBaseline(report, {
+      reviewedBy: "   ",
+      reviewedAt: "2026-02-01T00:00:00.000Z",
+      notes: "review",
+      suiteReady: true,
+      currentCorpusHash: report.corpusHash,
+    });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reasons.map((reason) => reason.code)).toContain("approval_incomplete");
+  });
+
   test("writes an approved baseline from a complete adjudicated run", () => {
     const report = reportFor(counts(1, 0));
     const baseline = approvedBaseline(report, { reviewedBy: "reviewer" });
@@ -552,7 +766,7 @@ async function silently(run: () => Promise<number>): Promise<number> {
 describe("baseline CLI", () => {
   test("returns the usage exit code without a report", async () => {
     const exitCode = await silently(() => runBaselineCli(["compare"]));
-    expect(exitCode).toBe(BASELINE_EXIT_CODES.usage);
+    expect(exitCode).toBe(2);
   });
 
   test("reports baseline-pending with exit 3 when no baseline file exists", async () => {
@@ -564,7 +778,7 @@ describe("baseline CLI", () => {
       const exitCode = await silently(() =>
         runBaselineCli(["compare", "--report", reportPath, "--baseline", missingBaseline]),
       );
-      expect(exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+      expect(exitCode).toBe(3);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -589,7 +803,7 @@ describe("baseline CLI", () => {
           "review",
         ]),
       );
-      expect(exitCode).toBe(BASELINE_EXIT_CODES.notEvaluated);
+      expect(exitCode).toBe(3);
       let wrote = true;
       try {
         await access(outPath);
@@ -598,6 +812,74 @@ describe("baseline CLI", () => {
       }
       expect(wrote).toBe(false);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses blank approval metadata without writing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-update-blank-"));
+    try {
+      const reportPath = join(dir, "score.json");
+      const outPath = join(dir, "primary-v1.json");
+      await writeFile(reportPath, renderScoreReportJson(reportFor(counts(1, 0))), "utf8");
+      const exitCode = await silently(() =>
+        runBaselineCli([
+          "update",
+          "--report",
+          reportPath,
+          "--out",
+          outPath,
+          "--reviewed-by",
+          "   ",
+          "--notes",
+          "review",
+        ]),
+      );
+      expect(exitCode).not.toBe(0);
+      let wrote = true;
+      try {
+        await access(outPath);
+      } catch {
+        wrote = false;
+      }
+      expect(wrote).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("refuses update mode in CI", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-update-ci-"));
+    const previousCi = process.env.CI;
+    process.env.CI = "true";
+    try {
+      const reportPath = join(dir, "score.json");
+      const outPath = join(dir, "primary-v1.json");
+      await writeFile(reportPath, renderScoreReportJson(reportFor(counts(1, 0))), "utf8");
+      const exitCode = await silently(() =>
+        runBaselineCli([
+          "update",
+          "--report",
+          reportPath,
+          "--out",
+          outPath,
+          "--reviewed-by",
+          "owner",
+          "--notes",
+          "review",
+        ]),
+      );
+      expect(exitCode).toBe(2);
+      let wrote = true;
+      try {
+        await access(outPath);
+      } catch {
+        wrote = false;
+      }
+      expect(wrote).toBe(false);
+    } finally {
+      if (previousCi === undefined) delete process.env.CI;
+      else process.env.CI = previousCi;
       await rm(dir, { recursive: true, force: true });
     }
   });

@@ -3,7 +3,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { detectLanguage } from "../src/diff/paths.ts";
-import { canonicalJson, sha256Hex } from "./canonical.ts";
+import { canonicalJson, compareText, sha256Hex } from "./canonical.ts";
 import { readCaseFixture, type CaseFixture } from "./fixture-repo.ts";
 import {
   type EvalCase,
@@ -50,10 +50,6 @@ export interface CorpusValidation {
 
 function issue(code: EvalIssueCode, path: string, message: string): EvalIssue {
   return { code, path, message };
-}
-
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function errorMessage(error: unknown): string {

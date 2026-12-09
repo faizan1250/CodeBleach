@@ -1,9 +1,10 @@
 import { isAcceptedFinding } from "../src/core/contracts.ts";
 import { RUN_ARTIFACT_SCHEMA_VERSION } from "../src/core/run-artifact.ts";
+import type { ResolvedConfig } from "../src/config/schema.ts";
 import { CategorySchema, type Category } from "../src/types/finding.ts";
 import type { ReviewUsage } from "../src/types/review.ts";
 import type { ValidatedFinding } from "../src/types/validation.ts";
-import { canonicalJson } from "./canonical.ts";
+import { canonicalJson, compareText } from "./canonical.ts";
 import type { EvalCaseCode, EvalCaseStatus } from "./run.ts";
 import { CASE_ID_PATTERN, type CaseKind, type EvalCase, type GoldReviewStatus } from "./types.ts";
 
@@ -217,6 +218,72 @@ export interface ScoreReportIdentity {
   readonly configHash: string | null;
   readonly rawOutputSchemaVersion: number | null;
   readonly scorerVersion: typeof SCORER_VERSION;
+  readonly resolvedConfig: ResolvedConfigSummary | null;
+}
+
+/**
+ * ADR 0047 D7 allowlist projection of `ResolvedConfig`: thresholds, caps, category
+ * flags, language, and rule/path counts only. Rule prose, ignore/path globs,
+ * filesystem paths, and secrets are never copied into a report or baseline.
+ */
+export interface ResolvedConfigSummary {
+  readonly reviewEnabled: boolean;
+  readonly categories: {
+    readonly bugs: boolean;
+    readonly security: boolean;
+    readonly performance: boolean;
+    readonly concurrency: boolean;
+  };
+  readonly severityThreshold: string;
+  readonly confidenceThreshold: number;
+  readonly maxFindings: number;
+  readonly maxChangedLinesPerFile: number;
+  readonly maxFileSizeKb: number;
+  readonly maxRunTimeMs: number;
+  readonly maxParseTimeMs: number;
+  readonly maxTotalParseTimeMs: number;
+  readonly maxTokensPerUnit: number;
+  readonly requestTimeoutMs: number;
+  readonly maxOutputTokens: number;
+  readonly maxRetries: number;
+  readonly maxConcurrentRequests: number;
+  readonly maxReviewUnitInputTokens: number;
+  readonly reviewTimeoutMs: number;
+  readonly language: string;
+  readonly ruleCount: number;
+  readonly pathOverrideCount: number;
+  readonly ignorePathCount: number;
+}
+
+export function summarizeResolvedConfig(config: ResolvedConfig): ResolvedConfigSummary {
+  return {
+    reviewEnabled: config.review.enabled,
+    categories: {
+      bugs: config.review.categories.bugs,
+      security: config.review.categories.security,
+      performance: config.review.categories.performance,
+      concurrency: config.review.categories.concurrency,
+    },
+    severityThreshold: config.review.severity_threshold,
+    confidenceThreshold: config.review.confidence_threshold,
+    maxFindings: config.review.max_findings,
+    maxChangedLinesPerFile: config.review.max_changed_lines_per_file,
+    maxFileSizeKb: config.review.max_file_size_kb,
+    maxRunTimeMs: config.context.max_run_time_ms,
+    maxParseTimeMs: config.context.max_parse_time_ms,
+    maxTotalParseTimeMs: config.context.max_total_parse_time_ms,
+    maxTokensPerUnit: config.context.max_tokens_per_unit,
+    requestTimeoutMs: config.llm.request_timeout_ms,
+    maxOutputTokens: config.llm.max_output_tokens,
+    maxRetries: config.llm.max_retries,
+    maxConcurrentRequests: config.llm.max_concurrent_requests,
+    maxReviewUnitInputTokens: config.llm.max_review_unit_input_tokens,
+    reviewTimeoutMs: config.llm.review_timeout_ms,
+    language: config.repository.language,
+    ruleCount: config.rules.length,
+    pathOverrideCount: config.path_overrides.length,
+    ignorePathCount: config.ignore.paths.length,
+  };
 }
 
 export interface PopulationPair {
@@ -279,7 +346,9 @@ export interface ScoreReportInput {
   readonly suiteId: string;
   readonly corpusHash: string | null;
   readonly partialCorpus: boolean;
-  readonly identity: Omit<ScoreReportIdentity, "scorerVersion">;
+  readonly identity: Omit<ScoreReportIdentity, "scorerVersion" | "resolvedConfig"> & {
+    readonly resolvedConfig?: ResolvedConfigSummary | null;
+  };
   readonly cases: readonly ScoreCaseInput[];
 }
 
@@ -351,10 +420,6 @@ interface ScoredCase {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function nonNegativeNumber(value: unknown): number | null {
@@ -1219,7 +1284,11 @@ export function buildScoreReport(input: ScoreReportInput): EvalScoreReport {
     corpusHash: input.corpusHash,
     caseIds: sortedCases.map((entry) => entry.caseId),
     partialCorpus: input.partialCorpus,
-    identity: { ...input.identity, scorerVersion: SCORER_VERSION },
+    identity: {
+      ...input.identity,
+      resolvedConfig: input.identity.resolvedConfig ?? null,
+      scorerVersion: SCORER_VERSION,
+    },
     caseCounts: buildCaseCounts(scored),
     incompleteCases: scored
       .filter((entry) => !entry.entry.scored)

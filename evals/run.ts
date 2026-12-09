@@ -16,7 +16,7 @@ import {
   type MaterializeOptions,
 } from "./fixture-repo.ts";
 import { type CaseSummary, type CorpusValidation, validateCorpus, runValidateCli } from "./validate.ts";
-import { EVAL_SUITE_ID, type EvalIssue } from "./types.ts";
+import { EVAL_SUITE_ID, RUN_ID_PATTERN, type EvalIssue } from "./types.ts";
 
 // ADR 0047 D5: per-case 20 min, run-level 330 min. Both are named constants and
 // changing them is a runner-contract change.
@@ -29,7 +29,6 @@ const CASE_STDERR_LIMIT_BYTES = 4 * 1024 * 1024;
 const TEST_FIXTURES_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_MESSAGE_CHARS = 300;
 const MAX_REPORT_ISSUES = 50;
-const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const EVAL_TEST_PATTERN = /^eval-.*\.test\.ts$/;
 const EXTRA_TEST_FILES: readonly string[] = [join("tests", "unit", "fake-provider.test.ts")];
 

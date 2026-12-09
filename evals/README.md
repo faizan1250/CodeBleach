@@ -165,9 +165,13 @@ creates a baseline from scripted or fabricated output.
   file and a pending stub produce `baseline_pending`, never a pass.
 - An approved baseline records the full-corpus identity tuple (corpus hash,
   sorted case IDs, provider, model, prompt version/hash, config hash,
-  raw-output schema version, scorer version), bug-case raw/accepted metrics,
-  per-category metrics, clean metrics, usage/cost/latency, `generatedAt`, the
-  source run ID, CodeBleach commit provenance, and human approval notes.
+  raw-output schema version, scorer version), a redacted non-secret
+  `resolvedConfig` summary beside `configHash` (thresholds, caps, category
+  flags, language, and rule/path/ignore counts only; no rule prose, globs,
+  filesystem paths, or secrets), bug-case raw/accepted metrics, per-category
+  metrics, clean metrics, usage/cost/latency, `generatedAt`, the source run ID,
+  CodeBleach commit provenance, and human approval notes. `configHash` remains
+  the gating identity; the summary is descriptive.
 - Schema validation is strict: unknown keys, unsupported versions, inconsistent
   confusion counts or derived rates, unsorted case IDs/categories,
   `suiteReady: false`, partial corpora, and metric values in a pending stub are
@@ -188,10 +192,13 @@ creates a baseline from scripted or fabricated output.
   override a precision regression.
 
 `update` is explicit and local. It refuses subsets, incomplete coverage,
-pending gold review, a stale corpus, incomplete identity, or missing headline
-metrics; it writes atomically and never commits, pushes, opens a PR, or runs in
-CI. The owner reviews the written `evals/baselines/primary-v1.json` and commits
-it in a human-reviewed PR.
+pending gold review, a stale corpus, incomplete identity (including the
+resolved config summary), or missing headline metrics; it also refuses to run
+when `CI` is truthy. It writes atomically and never commits, pushes, opens a
+PR, or runs in CI. Update records the measured snapshot even below the 0.80
+floor for delta tracking; it never implies a pass, and comparing the same
+snapshot still fails the floor gate. The owner reviews the written
+`evals/baselines/primary-v1.json` and commits it in a human-reviewed PR.
 
 ## `manifest.json`
 
