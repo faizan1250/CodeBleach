@@ -885,6 +885,18 @@ async function silently(run: () => Promise<number>): Promise<number> {
   }
 }
 
+/** Pins `CI` for the duration; local-path tests must not inherit the runner's `CI=true`. */
+async function withCi<T>(value: string, run: () => Promise<T>): Promise<T> {
+  const previous = process.env.CI;
+  process.env.CI = value;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.CI;
+    else process.env.CI = previous;
+  }
+}
+
 describe("baseline CLI", () => {
   test("returns the usage exit code without a report", async () => {
     const exitCode = await silently(() => runBaselineCli(["compare"]));
@@ -912,18 +924,20 @@ describe("baseline CLI", () => {
       const reportPath = join(dir, "score.json");
       const outPath = join(dir, "primary-v1.json");
       await writeFile(reportPath, renderScoreReportJson(reportFor(counts(1, 0))), "utf8");
-      const exitCode = await silently(() =>
-        runBaselineCli([
-          "update",
-          "--report",
-          reportPath,
-          "--out",
-          outPath,
-          "--reviewed-by",
-          "owner",
-          "--notes",
-          "review",
-        ]),
+      const exitCode = await withCi("0", () =>
+        silently(() =>
+          runBaselineCli([
+            "update",
+            "--report",
+            reportPath,
+            "--out",
+            outPath,
+            "--reviewed-by",
+            "owner",
+            "--notes",
+            "review",
+          ]),
+        ),
       );
       expect(exitCode).toBe(3);
       let wrote = true;
@@ -951,19 +965,21 @@ describe("baseline CLI", () => {
       });
       let exitCode = -1;
       try {
-        exitCode = await runBaselineCli([
-          "update",
-          "--report",
-          reportPath,
-          "--out",
-          outPath,
-          "--root",
-          dir,
-          "--reviewed-by",
-          "   ",
-          "--notes",
-          "review",
-        ]);
+        exitCode = await withCi("0", () =>
+          runBaselineCli([
+            "update",
+            "--report",
+            reportPath,
+            "--out",
+            outPath,
+            "--root",
+            dir,
+            "--reviewed-by",
+            "   ",
+            "--notes",
+            "review",
+          ]),
+        );
       } finally {
         log.mockRestore();
         error.mockRestore();
@@ -984,24 +1000,24 @@ describe("baseline CLI", () => {
 
   test("refuses update mode in CI", async () => {
     const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-update-ci-"));
-    const previousCi = process.env.CI;
-    process.env.CI = "true";
     try {
       const reportPath = join(dir, "score.json");
       const outPath = join(dir, "primary-v1.json");
       await writeFile(reportPath, renderScoreReportJson(reportFor(counts(1, 0))), "utf8");
-      const exitCode = await silently(() =>
-        runBaselineCli([
-          "update",
-          "--report",
-          reportPath,
-          "--out",
-          outPath,
-          "--reviewed-by",
-          "owner",
-          "--notes",
-          "review",
-        ]),
+      const exitCode = await withCi("true", () =>
+        silently(() =>
+          runBaselineCli([
+            "update",
+            "--report",
+            reportPath,
+            "--out",
+            outPath,
+            "--reviewed-by",
+            "owner",
+            "--notes",
+            "review",
+          ]),
+        ),
       );
       expect(exitCode).toBe(2);
       let wrote = true;
@@ -1012,8 +1028,6 @@ describe("baseline CLI", () => {
       }
       expect(wrote).toBe(false);
     } finally {
-      if (previousCi === undefined) delete process.env.CI;
-      else process.env.CI = previousCi;
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -1021,26 +1035,26 @@ describe("baseline CLI", () => {
   for (const value of ["0", "false", ""]) {
     test(`treats CI=${JSON.stringify(value)} as a local override`, async () => {
       const dir = await mkdtemp(join(tmpdir(), "codebleach-baseline-update-local-"));
-      const previousCi = process.env.CI;
-      process.env.CI = value;
       try {
         const reportPath = join(dir, "score.json");
         const outPath = join(dir, "primary-v1.json");
         await writeFile(reportPath, renderScoreReportJson(reportFor(counts(1, 0))), "utf8");
-        const exitCode = await silently(() =>
-          runBaselineCli([
-            "update",
-            "--report",
-            reportPath,
-            "--out",
-            outPath,
-            "--root",
-            dir,
-            "--reviewed-by",
-            "owner",
-            "--notes",
-            "review",
-          ]),
+        const exitCode = await withCi(value, () =>
+          silently(() =>
+            runBaselineCli([
+              "update",
+              "--report",
+              reportPath,
+              "--out",
+              outPath,
+              "--root",
+              dir,
+              "--reviewed-by",
+              "owner",
+              "--notes",
+              "review",
+            ]),
+          ),
         );
         // The empty root has no manifest, so the local run reaches the corpus
         // gate (exit 3) instead of the CI refusal (exit 2).
@@ -1053,8 +1067,6 @@ describe("baseline CLI", () => {
         }
         expect(wrote).toBe(false);
       } finally {
-        if (previousCi === undefined) delete process.env.CI;
-        else process.env.CI = previousCi;
         await rm(dir, { recursive: true, force: true });
       }
     });
