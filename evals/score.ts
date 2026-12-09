@@ -93,12 +93,14 @@ export interface CategoryConfusion {
 export interface CleanMetrics {
   readonly caseCount: number;
   readonly adjudicatedCaseCount: number;
+  /** Counts malformed/unparseable `findings` entries; unparseable does not mean absent. */
   readonly casesWithRawFindings: number;
   readonly adjudicatedCasesWithRawFindings: number;
   /** Percentage (0..100) of clean cases with at least one raw finding. */
   readonly rawFindingCasePercent: number | null;
   /** Percentage (0..100) of adjudicated clean cases with at least one raw finding. */
   readonly adjudicatedRawFindingCasePercent: number | null;
+  /** Parsed plus malformed/unparseable raw findings. */
   readonly totalRawFindings: number;
   readonly totalAcceptedFindings: number;
 }
@@ -133,6 +135,7 @@ export interface UsageCost {
   readonly complete: boolean;
 }
 
+/** Aggregates cover scored cases only (complete + readable artifact). */
 export interface UsageMetrics {
   readonly casesWithUsage: number;
   readonly units: UsageUnits;
@@ -154,12 +157,14 @@ export interface StageLatencyMetric extends LatencyMetric {
   readonly stage: string;
 }
 
+/** Aggregates cover scored cases only (complete + readable artifact). */
 export interface LatencyMetrics {
   /** Wall-clock case duration; never replaced by stage sums. */
   readonly wallClock: LatencyMetric;
   readonly stages: readonly StageLatencyMetric[];
 }
 
+/** Aggregates cover scored cases only (complete + readable artifact). */
 export interface CacheMetrics {
   readonly cases: number;
   readonly logicalUnits: number | null;
@@ -1028,8 +1033,11 @@ function scoreCase(input: ScoreCaseInput): ScoredCase {
 function buildCleanMetrics(cases: readonly ScoredCase[]): CleanMetrics {
   const clean = cases.filter((entry) => entry.entry.scored && entry.entry.kind === "clean");
   const adjudicated = clean.filter((entry) => entry.entry.goldReview === "adjudicated");
-  const casesWithRaw = clean.filter((entry) => entry.entry.raw.predicted > 0).length;
-  const adjudicatedWithRaw = adjudicated.filter((entry) => entry.entry.raw.predicted > 0).length;
+  // Malformed findings are still emitted findings: counting only parsed ones
+  // would let an all-unparseable clean artifact pass the zero-raw-findings gate.
+  const rawFindings = (entry: ScoredCase): number => entry.entry.raw.predicted + entry.entry.malformedRawFindings;
+  const casesWithRaw = clean.filter((entry) => rawFindings(entry) > 0).length;
+  const adjudicatedWithRaw = adjudicated.filter((entry) => rawFindings(entry) > 0).length;
   return {
     caseCount: clean.length,
     adjudicatedCaseCount: adjudicated.length,
@@ -1037,7 +1045,7 @@ function buildCleanMetrics(cases: readonly ScoredCase[]): CleanMetrics {
     adjudicatedCasesWithRawFindings: adjudicatedWithRaw,
     rawFindingCasePercent: ratio(casesWithRaw * 100, clean.length),
     adjudicatedRawFindingCasePercent: ratio(adjudicatedWithRaw * 100, adjudicated.length),
-    totalRawFindings: clean.reduce((sum, entry) => sum + entry.entry.raw.predicted, 0),
+    totalRawFindings: clean.reduce((sum, entry) => sum + rawFindings(entry), 0),
     totalAcceptedFindings: clean.reduce((sum, entry) => sum + entry.entry.accepted.predicted, 0),
   };
 }
@@ -1422,6 +1430,7 @@ export function renderScoreReportMarkdown(report: EvalScoreReport): string {
     `- Partial corpus: ${report.partialCorpus}`,
     `- Cases: ${report.caseCounts.scored} scored / ${report.caseCounts.total} total ` +
       `(${report.incompleteCases.length} incomplete)`,
+    `- Usage/latency/cache aggregates: scored cases only (complete + readable artifact)`,
     "",
     "## Bug cases (headline)",
     "",

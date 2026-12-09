@@ -129,9 +129,17 @@ durations. `evals/report.ts` is the only file-writing boundary; it writes
   all-case metrics are reported separately and never replace the headline.
 - Latency is nearest-rank: p50 `ceil(0.50*n)`, p95 `ceil(0.95*n)`, 1-based,
   `null` on empty. Wall clock is never replaced by stage sums.
+- Usage, latency, and cache aggregates cover **scored cases only** (status
+  `complete` and a readable artifact). A readable artifact for a non-complete
+  case is still excluded; its tokens, cost, and duration do not enter the
+  report. Baseline gates require all cases complete, so this never weakens a
+  comparison.
 - Token and cost totals sum known cases only and stay `null` when unknown. A
   total cost requires every case with at least one provider request to report
   a known cost.
+- Clean metrics count malformed/unparseable `findings` entries as raw findings;
+  a clean case whose findings all fail to parse still fails the
+  zero-raw-findings gate.
 - Reports carry `reportSchemaVersion: 1` and `scorerVersion: 1`. Re-scoring
   identical inputs is byte-identical except the injected `generatedAt`.
 

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeScoreReport } from "../../evals/report.ts";
@@ -586,6 +586,25 @@ describe("clean controls", () => {
     expect(report.categories.raw).toEqual([]);
   });
 
+  test("counts unparseable raw findings on clean cases", () => {
+    const report = buildScoreReport(
+      reportInput([
+        bugCase({
+          caseId: "case-clean",
+          kind: "clean",
+          expected: [],
+          artifact: artifact({ findings: [{ file: "", line: 1, category: "bug" }, null] }),
+        }),
+      ]),
+    );
+    expect(report.cases[0]?.malformedRawFindings).toBe(2);
+    expect(report.clean.casesWithRawFindings).toBe(1);
+    expect(report.clean.adjudicatedCasesWithRawFindings).toBe(1);
+    expect(report.clean.rawFindingCasePercent).toBe(100);
+    expect(report.clean.totalRawFindings).toBe(2);
+    expect(report.clean.totalAcceptedFindings).toBe(0);
+  });
+
   test("reports clean rate zero and null denominators", () => {
     const withClean = buildScoreReport(
       reportInput([bugCase({ caseId: "case-clean", kind: "clean", expected: [], artifact: artifact() })]),
@@ -960,6 +979,7 @@ const GOLDEN_MARKDOWN = `# CodeBleach evaluation score
 - CodeBleach commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 - Partial corpus: false
 - Cases: 2 scored / 2 total (0 incomplete)
+- Usage/latency/cache aggregates: scored cases only (complete + readable artifact)
 
 ## Bug cases (headline)
 
@@ -1203,6 +1223,18 @@ describe("report", () => {
       expect(paths.markdownPath).toBe(join(outDir, "score.md"));
       expect(await readFile(paths.jsonPath, "utf8")).toBe(renderScoreReportJson(report));
       expect(await readFile(paths.markdownPath, "utf8")).toBe(renderScoreReportMarkdown(report));
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not publish score.json when the Markdown rename fails", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "codebleach-score-"));
+    try {
+      await mkdir(join(outDir, "score.md"));
+      const report = buildScoreReport(reportInput([bugCase({ caseId: "case-a" })]));
+      await expect(writeScoreReport(outDir, report)).rejects.toThrow();
+      await expect(access(join(outDir, "score.json"))).rejects.toThrow();
     } finally {
       await rm(outDir, { recursive: true, force: true });
     }
