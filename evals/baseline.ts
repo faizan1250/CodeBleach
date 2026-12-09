@@ -2,6 +2,8 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { LANGUAGES } from "../src/config/schema.ts";
+import { SeveritySchema } from "../src/types/finding.ts";
 import { canonicalJson, compareText } from "./canonical.ts";
 import {
   type CategoryMetrics,
@@ -523,7 +525,8 @@ const LatencySchema = z
 
 // ADR 0047 D7 addendum 2026-12-09: allowlisted, non-secret resolved config
 // values recorded beside configHash. Rule prose, globs, paths, and credentials
-// never enter this shape.
+// never enter this shape. Severity and language are pinned to the config enums
+// so the summary cannot carry free text.
 const ResolvedConfigSummarySchema = z.strictObject({
   reviewEnabled: z.boolean(),
   categories: z.strictObject({
@@ -532,7 +535,7 @@ const ResolvedConfigSummarySchema = z.strictObject({
     performance: z.boolean(),
     concurrency: z.boolean(),
   }),
-  severityThreshold: z.string().min(1).max(20),
+  severityThreshold: SeveritySchema,
   confidenceThreshold: z.number().min(0).max(1),
   maxFindings: z.number().int().positive(),
   maxChangedLinesPerFile: z.number().int().positive(),
@@ -547,7 +550,8 @@ const ResolvedConfigSummarySchema = z.strictObject({
   maxConcurrentRequests: z.number().int().positive(),
   maxReviewUnitInputTokens: z.number().int().positive(),
   reviewTimeoutMs: z.number().int().positive(),
-  language: z.string().min(1).max(20),
+  // Mirrors supportedLanguages (src/context/language.ts) through the config enum.
+  language: z.enum(LANGUAGES),
   ruleCount: NonNegativeInteger,
   pathOverrideCount: NonNegativeInteger,
   ignorePathCount: NonNegativeInteger,
@@ -1434,14 +1438,8 @@ export function buildApprovedBaseline(
   report: BaselineCandidateReport,
   approval: BaselineApprovalInput,
 ): BaselineBuildResult {
-  const resolvedConfig = report.identity.resolvedConfig;
-  if (resolvedConfig === null) {
-    return {
-      ok: false,
-      reasons: [{ code: "identity_incomplete", message: "candidate identity is incomplete for: resolvedConfig" }],
-    };
-  }
   const reasons: BaselineReason[] = [];
+  const resolvedConfig = report.identity.resolvedConfig;
   if (approval.suiteReady !== true) {
     reasons.push({
       code: "suite_not_ready",
@@ -1492,7 +1490,8 @@ export function buildApprovedBaseline(
     "configHash",
     "rawOutputSchemaVersion",
   ] as const;
-  const incompleteIdentity = identityFields.filter((field) => report.identity[field] === null);
+  const incompleteIdentity: string[] = identityFields.filter((field) => report.identity[field] === null);
+  if (resolvedConfig === null) incompleteIdentity.push("resolvedConfig");
   if (incompleteIdentity.length > 0) {
     reasons.push({
       code: "identity_incomplete",
@@ -1531,7 +1530,11 @@ export function buildApprovedBaseline(
       message: "baseline approval requires a non-blank reviewer, notes, and ISO-8601 reviewedAt",
     });
   }
-  if (reasons.length > 0) return { ok: false, reasons };
+  if (reasons.length > 0 || resolvedConfig === null) {
+    // A null summary always records identity_incomplete above; the second
+    // clause only narrows the type without a non-null assertion.
+    return { ok: false, reasons };
+  }
 
   const baseline: ApprovedBaseline = {
     schemaVersion: BASELINE_SCHEMA_VERSION,
@@ -1577,7 +1580,19 @@ export function buildApprovedBaseline(
       notes: approval.notes,
     },
   };
-  return { ok: true, value: ApprovedBaselineSchema.parse(baseline) };
+  const parsed = ApprovedBaselineSchema.safeParse(baseline);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reasons: parsed.error.issues.map(
+        (issue): BaselineReason => ({
+          code: "baseline_invalid_schema",
+          message: `${issue.path.map(String).join(".") || "baseline"}: ${issue.message}`,
+        }),
+      ),
+    };
+  }
+  return { ok: true, value: parsed.data };
 }
 
 /** Canonical, atomic local write. Never commits, pushes, or opens a PR. */
@@ -1700,7 +1715,13 @@ async function runCompareCli(args: readonly string[]): Promise<number> {
   return evaluation.exitCode;
 }
 
-function refusalExitCode(reasons: readonly BaselineReason[]): number {
+// Refusal mapping: ineligible evidence (suite_not_ready, candidate_partial,
+// candidate_empty, candidate_incomplete, candidate_stale_corpus, gold_pending)
+// exits notEvaluated (3); a defective candidate report or approval
+// (identity_incomplete, metrics_incomplete, scorer_version_mismatch,
+// approval_incomplete, baseline_invalid_schema) exits fail (1). Mixed reasons
+// exit notEvaluated because the run cannot be evaluated at all.
+export function refusalExitCode(reasons: readonly BaselineReason[]): number {
   const notEligible: ReadonlySet<BaselineReasonCode> = new Set([
     "suite_not_ready",
     "candidate_partial",
@@ -1715,6 +1736,7 @@ function refusalExitCode(reasons: readonly BaselineReason[]): number {
 }
 
 function isCiEnvironment(env: Readonly<Record<string, string | undefined>>): boolean {
+  // CI=0/false (any case) and an empty value are local overrides, not CI.
   const value = env.CI;
   return value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
 }

@@ -194,7 +194,12 @@ creates a baseline from scripted or fabricated output.
 `update` is explicit and local. It refuses subsets, incomplete coverage,
 pending gold review, a stale corpus, incomplete identity (including the
 resolved config summary), or missing headline metrics; it also refuses to run
-when `CI` is truthy. It writes atomically and never commits, pushes, opens a
+when `CI` is truthy (unset, empty, `0`, and `false` are local). Refusals exit
+`3` for ineligible evidence (suite not ready, partial/empty/incomplete/stale
+candidate, pending gold review) and `1` for a defective report or approval
+(incomplete identity or metrics, scorer drift, incomplete approval, or a
+baseline schema violation); usage/IO errors and the CI refusal exit `2`. It
+writes atomically and never commits, pushes, opens a
 PR, or runs in CI. Update records the measured snapshot even below the 0.80
 floor for delta tracking; it never implies a pass, and comparing the same
 snapshot still fails the floor gate. The owner reviews the written

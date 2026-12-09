@@ -1,7 +1,8 @@
 import { isAcceptedFinding } from "../src/core/contracts.ts";
 import { RUN_ARTIFACT_SCHEMA_VERSION } from "../src/core/run-artifact.ts";
 import type { ResolvedConfig } from "../src/config/schema.ts";
-import { CategorySchema, type Category } from "../src/types/finding.ts";
+import type { Language } from "../src/types/diff.ts";
+import { CategorySchema, type Category, type Severity } from "../src/types/finding.ts";
 import type { ReviewUsage } from "../src/types/review.ts";
 import type { ValidatedFinding } from "../src/types/validation.ts";
 import { canonicalJson, compareText } from "./canonical.ts";
@@ -234,7 +235,7 @@ export interface ResolvedConfigSummary {
     readonly performance: boolean;
     readonly concurrency: boolean;
   };
-  readonly severityThreshold: string;
+  readonly severityThreshold: Severity;
   readonly confidenceThreshold: number;
   readonly maxFindings: number;
   readonly maxChangedLinesPerFile: number;
@@ -249,7 +250,7 @@ export interface ResolvedConfigSummary {
   readonly maxConcurrentRequests: number;
   readonly maxReviewUnitInputTokens: number;
   readonly reviewTimeoutMs: number;
-  readonly language: string;
+  readonly language: Language;
   readonly ruleCount: number;
   readonly pathOverrideCount: number;
   readonly ignorePathCount: number;

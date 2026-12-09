@@ -638,3 +638,20 @@ bug-case precision is below 0.80. It never implies a pass: `compare` against
 the same snapshot still fails gate 3 with `precision_floor_unmet`. An approved
 baseline is a snapshot, not a quality endorsement; only a full gate pass exits
 `0`.
+
+## Addendum 2026-12-09 — resolved-config enums and update refusal mapping
+
+`identity.resolvedConfig.severityThreshold` and `.language` are pinned to the
+config enums (`SeveritySchema`, `LANGUAGES`, the latter mirroring
+`supportedLanguages`) instead of bounded strings, so the "no free text" rule is
+structural for both reports and baselines.
+
+`update` collects every refusal reason before returning, never stops at the
+first, and validates the assembled baseline with `safeParse` instead of
+throwing; a schema violation surfaces as a `baseline_invalid_schema` refusal.
+Refusals exit `3` for ineligible evidence (`suite_not_ready`,
+`candidate_partial`, `candidate_empty`, `candidate_incomplete`,
+`candidate_stale_corpus`, `gold_pending`) and `1` for a defective report or
+approval (`identity_incomplete`, `metrics_incomplete`,
+`scorer_version_mismatch`, `approval_incomplete`, `baseline_invalid_schema`);
+mixed reasons exit `3`. Usage/IO errors and the `CI` refusal exit `2`.
