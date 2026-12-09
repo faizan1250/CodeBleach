@@ -68,12 +68,13 @@ prompt, provider, review engine, or validator.
   `--convention-advisory`, or a publishing mode; `--no-env-file` stops Bun from
   re-adding `.env` values, and the child environment is an allowlist that
   excludes `GITHUB_TOKEN` and PR identity variables.
-- `live` is default-off and requires all four gates: `--allow-live`, a non-empty
-  `OPENCODE_API_KEY`, exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`, and
-  `suiteReady: true` for a full run. Missing any gate records every selected
-  case as `pending` / `operator_gate_missing`, executes nothing, and exits 3.
-  The production provider is called for every review unit once all gates pass;
-  `--dry-run` only prevents publishing.
+- `live` is default-off and requires `--allow-live`, a non-empty
+  `OPENCODE_API_KEY`, and exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`.
+  Missing any of these records every selected case as `pending` /
+  `operator_gate_missing`, executes nothing, and exits 3. Additionally, a full
+  run requires `suiteReady: true`; a not-ready corpus is `ineligible` /
+  `suite_not_ready` instead. The production provider is called for every review
+  unit once all gates pass; `--dry-run` only prevents publishing.
 - `--allow-live` is defense in depth for the parent gate. Bun itself loads the
   repo-root `.env`, so clearing shell variables does not close the gate when
   `.env` defines the key or consent. Run

@@ -454,6 +454,28 @@ describe("eval runner eligibility and cleanup", () => {
     });
   });
 
+  test("in-flight caller abort is case_aborted, not a deadline message", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const controller = new AbortController();
+      const harness = makeHarness({
+        execution: (request) =>
+          new Promise((resolve) => {
+            const finish = (): void =>
+              resolve({ ok: false, code: "case_aborted", message: "child aborted", durationMs: 1 });
+            if (request.signal?.aborted === true) finish();
+            else request.signal?.addEventListener("abort", finish, { once: true });
+            controller.abort();
+          }),
+      });
+      const result = await runEval(
+        runOptions(reportsRoot, harness.deps, { signal: controller.signal, perCaseTimeoutMs: 60_000 }),
+      );
+      expect(result.report.cases[0]?.status).toBe("failed");
+      expect(result.report.cases[0]?.code).toBe("case_aborted");
+      expect(result.report.cases[0]?.message).toBe("case was cancelled by the operator");
+    });
+  });
+
   test("materialization that outlives the run budget is run_budget_exceeded", async () => {
     await withReportsRoot(async (reportsRoot) => {
       const harness = makeHarness({ materialize: (_caseId, _caseDir, options) => abortedFixture(options) });
@@ -461,6 +483,7 @@ describe("eval runner eligibility and cleanup", () => {
       const result = await runEval(runOptions(reportsRoot, deps, { perCaseTimeoutMs: 60_000, runBudgetMs: 500 }));
       expect(result.report.cases[0]?.status).toBe("failed");
       expect(result.report.cases[0]?.code).toBe("run_budget_exceeded");
+      expect(result.report.cases[0]?.message).toBe("case exceeded the remaining run budget");
       expect(harness.executed).toEqual([]);
     });
   });

@@ -85,6 +85,10 @@ export type CaseExecutionFailureCode =
   | "case_exit_nonzero"
   | "case_output_limit";
 
+// Codes a case can be forced into by the deadline signal, independent of the
+// child's own result.
+type DeadlineFailureCode = "case_aborted" | "case_timeout" | "run_budget_exceeded";
+
 export type EvalCaseCode =
   | "complete"
   | CaseExecutionFailureCode
@@ -782,15 +786,21 @@ async function executeOneCase(input: {
 
   // A deadline reached through the combined signal is not reported as a plain
   // abort: the cause decides between the case deadline and the run budget.
-  const deadlineCode = (): EvalCaseCode | null => {
+  const deadlineCode = (): DeadlineFailureCode | null => {
     if (callerAborted()) return "case_aborted";
     if (timedOut) return input.timeoutCode;
     return null;
   };
-  const timeoutMessage = (): string =>
-    input.timeoutCode === "case_timeout"
-      ? `case exceeded the ${input.timeoutMs}ms per-case deadline`
-      : "case exceeded the remaining run budget";
+  const deadlineMessage = (code: DeadlineFailureCode): string => {
+    switch (code) {
+      case "case_aborted":
+        return "case was cancelled by the operator";
+      case "case_timeout":
+        return `case exceeded the ${input.timeoutMs}ms per-case deadline`;
+      case "run_budget_exceeded":
+        return "case exceeded the remaining run budget";
+    }
+  };
   const writeFailureLogs = async (
     stdout: Uint8Array | undefined,
     stderr: Uint8Array | undefined,
@@ -811,7 +821,7 @@ async function executeOneCase(input: {
         caseId: input.caseId,
         status: forced === null ? "ineligible" : "failed",
         code: forced ?? "case_fixture_invalid",
-        message: forced === null ? fixtureIssueMessage(material.issues) : timeoutMessage(),
+        message: forced === null ? fixtureIssueMessage(material.issues) : deadlineMessage(forced),
         durationMs: input.deps.now() - started,
         summary: input.summary,
         fixture: null,
@@ -834,7 +844,7 @@ async function executeOneCase(input: {
       const forced = deadlineCode();
       if (!execution.ok) {
         const code = forced ?? (execution.code === "case_timeout" ? input.timeoutCode : execution.code);
-        const message = forced === null ? execution.message : timeoutMessage();
+        const message = forced === null ? execution.message : deadlineMessage(forced);
         await writeFailureLogs(execution.stdout, execution.stderr, message);
         result = completedCaseResult({
           caseId: input.caseId,
@@ -847,12 +857,12 @@ async function executeOneCase(input: {
           view: null,
         });
       } else if (forced !== null) {
-        await writeFailureLogs(execution.stdout, execution.stderr, timeoutMessage());
+        await writeFailureLogs(execution.stdout, execution.stderr, deadlineMessage(forced));
         result = completedCaseResult({
           caseId: input.caseId,
           status: "failed",
           code: forced,
-          message: timeoutMessage(),
+          message: deadlineMessage(forced),
           durationMs,
           summary: input.summary,
           fixture: material.value,
@@ -904,7 +914,7 @@ async function executeOneCase(input: {
       caseId: input.caseId,
       status: "failed",
       code: forced ?? "case_internal_error",
-      message: forced === null ? errorMessage(error) : timeoutMessage(),
+      message: forced === null ? errorMessage(error) : deadlineMessage(forced),
       durationMs: input.deps.now() - started,
       summary: input.summary,
       fixture: materialized,
@@ -1212,9 +1222,10 @@ const TEST_FIXTURES_USAGE = "usage: bun evals/run.ts test-fixtures";
 const LIVE_USAGE = `usage: bun evals/run.ts live --allow-live [--case <id>]... [--max-cases <n>] [--out <dir>] [--run-id <id>]
 
 --allow-live is required. Live mode also needs OPENCODE_API_KEY and exact
-CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true, plus suiteReady: true for a full
-corpus. Missing any gate records every selected case as pending
-(operator_gate_missing) and exits 3 before fixture materialization.
+CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true; missing any of these records every
+selected case as pending (operator_gate_missing) and exits 3 before fixture
+materialization. A full run additionally needs suiteReady: true; a not-ready
+corpus is ineligible (suite_not_ready), not pending.
 
 Bun loads a repo-root .env automatically. If .env defines the key or consent, a
 cleared shell does not close the gate; use

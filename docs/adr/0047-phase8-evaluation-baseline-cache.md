@@ -599,11 +599,12 @@ separately-tested compatibility fixes.
 
 P8-02 adds an explicit `--allow-live` flag to the `live` mode. It is additive
 to D5 and relaxes nothing: a live run now requires the flag, a non-empty
-`OPENCODE_API_KEY`, exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`, and
-`suiteReady: true` for a full corpus. Missing any gate records every selected
-case as `pending` / `operator_gate_missing` and exits 3 before fixture
-materialization, so no provider request is made even when the environment
-values are present.
+`OPENCODE_API_KEY`, and exact `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true`.
+Missing any of these records every selected case as `pending` /
+`operator_gate_missing` and exits 3 before fixture materialization, so no
+provider request is made even when the environment values are present. A full
+run additionally requires `suiteReady: true`; a not-ready corpus is
+`ineligible` / `suite_not_ready`, not `pending`.
 
 Reason: Bun auto-loads a repo-root `.env` into `process.env` by default. That
 is Bun behavior, not runner code, so an operator who clears shell variables
