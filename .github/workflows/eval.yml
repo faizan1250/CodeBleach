@@ -1,0 +1,119 @@
+name: eval
+
+# Manual owner action only. A live evaluation spends provider money and sends
+# committed fixture content to the configured provider, so it never runs on
+# push or pull_request and never from a non-main ref.
+on:
+  workflow_dispatch:
+    inputs:
+      run_live:
+        description: "Run the live evaluation now (true). Training consent and the API key are still required."
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One live evaluation at a time. A queued dispatch waits instead of cancelling
+# an in-flight corpus run, whose completed cases cannot be recovered.
+concurrency:
+  group: codebleach-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    # github.ref is the ref the operator dispatched on: anything other than
+    # main skips the job before any step, checkout, or secret use.
+    if: github.ref == 'refs/heads/main'
+    # The runner bounds itself at 330 minutes with 20 minutes per case
+    # (evals/run.ts); the job bound leaves room for checkout, install, and
+    # writing the aggregate report.
+    timeout-minutes: 360
+    env:
+      RUN_ID: dispatch-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      # Two independent gates: the dispatch opt-in and the owner's exact
+      # training-consent variable, plus a configured API key. All are checked
+      # before checkout, install, or any provider call. Repository consent does
+      # not replace the separate OpenCode workspace training-data toggle.
+      - name: Check live opt-in, training consent, and API key
+        id: consent
+        env:
+          RUN_LIVE: ${{ inputs.run_live }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          TRAINING_CONSENT: ${{ vars.CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING }}
+        run: |
+          reasons=()
+          if [ "$RUN_LIVE" != "true" ]; then
+            if [ -z "$RUN_LIVE" ]; then
+              reasons+=("workflow_dispatch input run_live is unset; expected true")
+            else
+              reasons+=("workflow_dispatch input run_live is not exactly true; no live evaluation runs")
+            fi
+          fi
+          if [ "$TRAINING_CONSENT" != "true" ]; then
+            if [ -z "$TRAINING_CONSENT" ]; then
+              reasons+=("repository variable CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING is unset; expected the exact value true")
+            else
+              reasons+=("repository variable CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING is not exactly true; no live evaluation runs")
+            fi
+          fi
+          if [ -z "$OPENCODE_API_KEY" ]; then
+            reasons+=("OPENCODE_API_KEY secret is unset")
+          fi
+          if [ ${#reasons[@]} -eq 0 ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Live evaluation enabled: run_live is true, training consent is exactly true, and the API key is configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "Live evaluation skipped: no checkout, install, provider call, or publish ran." >> "$GITHUB_STEP_SUMMARY"
+          for reason in "${reasons[@]}"; do
+            echo "live evaluation skipped: $reason"
+            echo "- Reason: $reason" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "Both the run_live dispatch input and the repository variable CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING must be exactly true, and OPENCODE_API_KEY must be set. Training-data consent is per-protocol: setting the repository variable does not replace the separate OpenCode workspace training-data toggle, and this workflow never changes it." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - name: Checkout main
+        if: steps.consent.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Set up Bun
+        if: steps.consent.outputs.enabled == 'true'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+      - name: Install dependencies
+        if: steps.consent.outputs.enabled == 'true'
+        run: bun install --frozen-lockfile
+      - name: Run full live evaluation
+        if: steps.consent.outputs.enabled == 'true'
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Pass the operator's actual value; never hard-code consent here.
+          CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING: ${{ vars.CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING }}
+        # Full corpus only: --case and --max-cases subsets are permanently
+        # baseline-ineligible, and the runner adds --dry-run to every case, so
+        # this never publishes. --no-env-file keeps a stray .env from opening
+        # the runner's own key/consent gate.
+        run: |
+          bun --no-env-file evals/run.ts live --allow-live --run-id "$RUN_ID"
+      # Aggregate-only artifact: report.json and report.md are allowlisted
+      # summaries. Per-case run.json (findings, evidence, source excerpts) and
+      # case-result.json sidecars stay local and are never uploaded. The run
+      # attempt belongs in the name: v4+ artifact names are immutable per run,
+      # so a Re-run (same run_id) would otherwise fail the upload with 409.
+      - name: Upload aggregate report
+        if: always() && steps.consent.outputs.enabled == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codebleach-eval-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evals/reports/${{ env.RUN_ID }}/report.json
+            evals/reports/${{ env.RUN_ID }}/report.md
+          retention-days: 7
+          if-no-files-found: error
