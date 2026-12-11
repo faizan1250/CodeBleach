@@ -60,13 +60,12 @@ describe("p8-05 eval workflow", () => {
   test("only a manual dispatch triggers the workflow", async () => {
     const text = await workflow();
     const on = section(text, "\non:\n", "\npermissions:");
-    expect(on).toContain("workflow_dispatch:");
-    expect(on).not.toContain("push:");
-    expect(on).not.toContain("pull_request:");
-    expect(on).not.toContain("schedule:");
-    expect(on).not.toContain("workflow_call:");
-    expect(on).not.toContain("repository_dispatch:");
-    expect(on).not.toContain("merge_group:");
+    // Allowlist, not a denylist: exactly one trigger key at the 2-space level.
+    const triggerKeys = on
+      .split("\n")
+      .filter((line) => line.startsWith("  ") && !line.startsWith("   "))
+      .map((line) => line.trim().split(":")[0]);
+    expect(triggerKeys).toEqual(["workflow_dispatch"]);
     expect(text).not.toContain("pull_request_target");
     expect(text).not.toContain("github.event.pull_request");
   });
