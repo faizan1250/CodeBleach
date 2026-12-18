@@ -216,6 +216,27 @@ describe("response cache layout and open", () => {
     }
   });
 
+  test("opens outside a Git work tree regardless of ambient locale", async () => {
+    const setup = await tempSetup();
+    const previous = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE };
+    try {
+      process.env.LC_ALL = "de_DE.UTF-8";
+      process.env.LANG = "de_DE.UTF-8";
+      process.env.LANGUAGE = "de";
+      const cache = await openResponseCache({ cwd: setup.cwd, repoRoot: setup.repo });
+      expect(cache.root).toBe(
+        join(resolve(setup.cwd), ".reviewer-cache", "primary-v1", repoScopeFor(setup.repo), "local"),
+      );
+      expect(await pathExists(cache.root)).toBe(false);
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await setup.cleanup();
+    }
+  });
+
   test("refuses an unignored cache root inside a Git work tree, fails closed", async () => {
     const repo = await makeRepo();
     try {

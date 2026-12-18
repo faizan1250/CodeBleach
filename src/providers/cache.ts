@@ -20,6 +20,14 @@ const KEY_PATTERN = /^[0-9a-f]{64}$/;
 const ENTRY_FILE_PATTERN = /^[0-9a-f]{64}\.json$/;
 const GIT_TIMEOUT_MS = 10_000;
 const NOT_A_GIT_REPOSITORY = "not a git repository";
+// Pin Git diagnostics to English: localized stderr would not match
+// NOT_A_GIT_REPOSITORY and would wrongly fail closed outside work trees.
+const WORK_TREE_PROBE_ENV: Record<string, string | undefined> = {
+  LC_ALL: "C",
+  LANG: "C",
+  LANGUAGE: undefined,
+  GIT_TERMINAL_PROMPT: "0",
+};
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 
@@ -225,6 +233,7 @@ async function insideWorkTree(cwd: string): Promise<boolean> {
     await runProcess({
       cmd: ["git", "rev-parse", "--show-toplevel"],
       cwd,
+      env: WORK_TREE_PROBE_ENV,
       timeoutMs: GIT_TIMEOUT_MS,
       includeFailureOutput: true,
     });
