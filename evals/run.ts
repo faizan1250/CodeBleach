@@ -6,7 +6,7 @@ import { ReviewerError } from "../src/core/errors.ts";
 import { RUN_ARTIFACT_SCHEMA_VERSION } from "../src/core/run-artifact.ts";
 import { API_KEY_ENV, FIXED_PROVIDER, TRAINING_OPT_IN_ENV } from "../src/llm/constants.ts";
 import { isTrainingOptIn } from "../src/llm/training-gate.ts";
-import type { ReviewUsage } from "../src/types/review.ts";
+import type { ReviewCacheCounters, ReviewUsage } from "../src/types/review.ts";
 import { runProcess, type ProcessFailureReason } from "../src/utils/spawn.ts";
 import { canonicalJson, sha256Hex } from "./canonical.ts";
 import {
@@ -152,6 +152,8 @@ export interface EvalCaseResult {
   readonly configHash: string | null;
   readonly units: EvalUnitCounts | null;
   readonly usage: ReviewUsage | null;
+  /** Response-cache counters from run.json; null when the cache was disabled. */
+  readonly cache: ReviewCacheCounters | null;
   readonly stages: readonly EvalStageDuration[];
   readonly validationSummary: EvalValidationCounts | null;
 }
@@ -194,6 +196,7 @@ export interface RunArtifactView {
   readonly configHash: string | null;
   readonly units: EvalUnitCounts;
   readonly usage: ReviewUsage | null;
+  readonly cache: ReviewCacheCounters | null;
   readonly stages: readonly EvalStageDuration[];
   readonly validationSummary: EvalValidationCounts | null;
 }
@@ -459,6 +462,38 @@ function copyUsage(value: unknown): ReviewUsage | null {
   return usage;
 }
 
+function copyCacheCounters(value: unknown): ReviewCacheCounters | null {
+  if (!isRecord(value)) return null;
+  const logicalUnits = nonNegativeInteger(value.logicalUnits);
+  const hits = nonNegativeInteger(value.hits);
+  const misses = nonNegativeInteger(value.misses);
+  const providerRequests = nonNegativeInteger(value.providerRequests);
+  const providerRequestsSaved = nonNegativeInteger(value.providerRequestsSaved);
+  if (
+    logicalUnits === null ||
+    hits === null ||
+    misses === null ||
+    providerRequests === null ||
+    providerRequestsSaved === null
+  ) {
+    return null;
+  }
+  const counters: ReviewCacheCounters = {
+    logicalUnits,
+    hits,
+    misses,
+    providerRequests,
+    providerRequestsSaved,
+  };
+  const entries = nonNegativeInteger(value.entries);
+  const bytes = nonNegativeInteger(value.bytes);
+  const evictions = nonNegativeInteger(value.evictions);
+  if (entries !== null) counters.entries = entries;
+  if (bytes !== null) counters.bytes = bytes;
+  if (evictions !== null) counters.evictions = evictions;
+  return counters;
+}
+
 function copyValidationSummary(value: unknown): EvalValidationCounts | null {
   if (!isRecord(value)) return null;
   const total = nonNegativeInteger(value.total);
@@ -575,6 +610,7 @@ export function inspectRunArtifact(value: unknown): RunArtifactInspection {
         failed: nonNegativeInteger(value.reviewUnitsFailed),
       },
       usage: copyUsage(value.reviewUsage),
+      cache: copyCacheCounters(value.cache),
       stages: copyStages(value.stages),
       validationSummary,
     },
@@ -630,6 +666,7 @@ function baseCaseResult(input: {
     configHash: null,
     units: null,
     usage: null,
+    cache: null,
     stages: [],
     validationSummary: null,
   };
@@ -664,6 +701,7 @@ function completedCaseResult(input: {
     configHash: view?.configHash ?? null,
     units: view?.units ?? null,
     usage: view?.usage ?? null,
+    cache: view?.cache ?? null,
     stages: view?.stages ?? [],
     validationSummary: view?.validationSummary ?? null,
   };

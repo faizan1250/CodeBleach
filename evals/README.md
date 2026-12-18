@@ -107,7 +107,8 @@ prompt, provider, review engine, or validator.
   Captured child output is written to the logs on success and failure paths,
   capped at 4 MiB per stream. `run.json` is sensitive local data;
   `case-result.json` and the aggregate report contain no findings, source,
-  prompts, or secrets.
+  prompts, or secrets. Both also carry the additive `cache` counters from
+  `run.json` (null when the response cache was disabled).
 - Temporary fixture repositories are removed in `finally` on success and
   failure paths. Ctrl-C aborts the in-flight child and records remaining cases
   as not run.
