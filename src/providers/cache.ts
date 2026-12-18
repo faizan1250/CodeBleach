@@ -19,6 +19,7 @@ export const RESPONSE_CACHE_LAYOUT = "primary-v1";
 const KEY_PATTERN = /^[0-9a-f]{64}$/;
 const ENTRY_FILE_PATTERN = /^[0-9a-f]{64}\.json$/;
 const GIT_TIMEOUT_MS = 10_000;
+const NOT_A_GIT_REPOSITORY = "not a git repository";
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 
@@ -214,13 +215,27 @@ function processDetails(error: unknown): ProcessFailureDetails | undefined {
   return typeof cause === "object" && cause !== null ? (cause as ProcessFailureDetails) : undefined;
 }
 
+function isNotGitRepository(stderr: Uint8Array | undefined): boolean {
+  if (stderr === undefined) return false;
+  return new TextDecoder("utf-8", { fatal: false }).decode(stderr).toLowerCase().includes(NOT_A_GIT_REPOSITORY);
+}
+
 async function insideWorkTree(cwd: string): Promise<boolean> {
   try {
-    await runProcess({ cmd: ["git", "rev-parse", "--show-toplevel"], cwd, timeoutMs: GIT_TIMEOUT_MS });
+    await runProcess({
+      cmd: ["git", "rev-parse", "--show-toplevel"],
+      cwd,
+      timeoutMs: GIT_TIMEOUT_MS,
+      includeFailureOutput: true,
+    });
     return true;
   } catch (error) {
-    // Exit failure means "not a work tree"; anything else cannot be proven safe.
-    if (processDetails(error)?.reason === "exit") return false;
+    // Only the canonical non-repository exit proves outside any work tree;
+    // every other failure (corrupt config, timeout, overflow) fails closed.
+    const details = processDetails(error);
+    if (details?.reason === "exit" && details.exitCode === 128 && isNotGitRepository(details.stderr)) {
+      return false;
+    }
     throw new ReviewerError({
       code: "CONFIG_INVALID",
       message: "CACHE_ROOT_NOT_IGNORED: could not determine whether the cache root is inside a Git work tree",

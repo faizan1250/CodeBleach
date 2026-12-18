@@ -361,6 +361,52 @@ describe("completeJsonWithStats response cache seam", () => {
     }
   });
 
+  test("key construction failures reject before provider calls or cache writes", async () => {
+    const env = await setup();
+    try {
+      const cache = new ResponseCache({ cwd: env.cwd, repoRoot: env.repo });
+
+      const badKeyProvider = new NamedProvider("fake", [{ respond: { tag: "unexpected" } }]);
+      await expect(
+        completeJsonWithStats(
+          badKeyProvider,
+          baseRequest({ temperature: Number.NaN }),
+          PayloadSchema,
+          newJsonCallStats(),
+          undefined,
+          context(cache),
+        ),
+      ).rejects.toThrow("canonical JSON requires finite numbers");
+      expect(badKeyProvider.calls).toHaveLength(0);
+
+      const badSchemaProvider = new NamedProvider("fake", [{ respond: { tag: "unexpected" } }]);
+      await expect(
+        completeJsonWithStats(
+          badSchemaProvider,
+          baseRequest(),
+          z.bigint(),
+          newJsonCallStats(),
+          undefined,
+          context(cache),
+        ),
+      ).rejects.toThrow("BigInt cannot be represented in JSON Schema");
+      expect(badSchemaProvider.calls).toHaveLength(0);
+
+      expect(await pathExists(cache.root)).toBe(false);
+      expect(await pathExists(join(env.cwd, ".reviewer-cache"))).toBe(false);
+      expect(cache.counters()).toMatchObject({
+        logicalUnits: 0,
+        hits: 0,
+        misses: 0,
+        providerRequests: 0,
+        providerRequestsSaved: 0,
+        evictions: 0,
+      });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   test("each semantic change misses while the identical request hits", async () => {
     const env = await setup();
     try {

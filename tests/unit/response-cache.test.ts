@@ -238,6 +238,24 @@ describe("response cache layout and open", () => {
       await repo.cleanup();
     }
   });
+
+  test("refuses to open when the work-tree probe fails with a corrupt Git config", async () => {
+    const repo = await makeRepo();
+    try {
+      await writeFile(join(repo.dir, ".git", "config"), "garbage [[[", "utf8");
+      const failure = await openResponseCache({ cwd: repo.dir, repoRoot: repo.dir }).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(ReviewerError);
+      expect((failure as ReviewerError).code).toBe("CONFIG_INVALID");
+      expect((failure as ReviewerError).message).toContain("CACHE_ROOT_NOT_IGNORED");
+      expect((failure as ReviewerError).message).toContain("could not determine");
+      expect(await pathExists(join(repo.dir, ".reviewer-cache"))).toBe(false);
+    } finally {
+      await repo.cleanup();
+    }
+  });
 });
 
 describe("response cache runCached", () => {
