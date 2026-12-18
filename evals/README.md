@@ -247,7 +247,7 @@ licenses, metrics, or approval metadata.
 1. Open the workflow run's job summary: a skipped run lists
    `Live evaluation skipped...` and each exact reason; an enabled run states
    live evaluation is enabled. A completed full run uploads only
-   `codebleach-eval-<run_id>-<run_attempt>` containing `report.json` and
+   `codebleach-eval-${{ github.run_id }}-${{ github.run_attempt }}` containing `report.json` and
    `report.md` (7-day retention); per-case `run.json`, findings, evidence, and
    logs are never uploaded. Check `report.json` for `status`, `counts`,
    `suiteReady`, `readinessCodes`, `baselineEligible`, and `cache: null`.

@@ -7,7 +7,7 @@
 **Base branch:** `main`  
 **Planning baseline:** `ae2b9419abb1b57053039b3fd683711879548ae2` (PR #88, 2026-12-06)  
 **As-built verified against:** `main` at `668a05dc7d37902dfc4dc09c76e1e7407bc165de` (PR #96 merge, 2026-12-18)  
-**Normative decisions:** ADR 0047 (`docs/adr/0047-phase8-evaluation-baseline-cache.md`) and its addenda (2026-12-08 `--allow-live`; 2026-12-09 resolved-config/update guard/snapshot and enum/refusal mapping)
+**Normative decisions:** ADR 0047 (`docs/adr/0047-phase8-evaluation-baseline-cache.md`) and its addenda (2026-12-08 `--allow-live`; 2026-12-09 resolved-config/update guard/snapshot and enum/refusal mapping; 2026-12-18 implementation status and scoring producer boundary)
 
 This plan implements the Phase 8 roadmap already recorded in `systemdesign.md` §9–§13 and `implementation.md` §2: **evaluation dataset, metrics, baselines, cost/latency evaluation, response caching, and incremental review**. It is not a general feature expansion.
 
@@ -979,7 +979,7 @@ or claim empirical acceptance.
 | P8-05 | `.github/workflows/eval.yml`: dispatch-only, main-only, consent/key/`run_live` gate before checkout, read-only, pinned actions, full-corpus live run, aggregate-only artifact | #94 | `e9f3f603a42a2db7ceec17a9269bfe95b08c81ee` |
 | P8-06 | Schema-valid response cache seam: `src/providers/cache.ts`, JSON boundary wiring, CLI `--dry-run --cache` opt-in, ignore precheck, bounds/atomic/corruption safety, additive `run.json` v2 `cache` block | #95 | `0f597d0688b7809d8eb53a04d3f9fe8cf4448677` |
 | P8-07 | Runner cache counters in `case-result.json`/`report.json`/`report.md`; incremental exact-request reuse integration proofs and docs | #96 | `668a05dc7d37902dfc4dc09c76e1e7407bc165de` |
-| P8-08 | README, `systemdesign.md`, `evals/README.md`, `implementation-phase8.md` as-built/closure, owner action checklist and final status sweep (this branch; PR pending) | pending | pending |
+| P8-08 | README, `systemdesign.md`, `evals/README.md`, `docs/adr/0047-phase8-evaluation-baseline-cache.md` (2026-12-18 addendum), `implementation-phase8.md` as-built/closure, owner action checklist and final status sweep (this branch; PR pending) | pending | pending |
 
 ### 17.3 Module map
 
