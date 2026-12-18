@@ -51,9 +51,13 @@ evals/
 ```bash
 bun run evals:validate
 bun evals/validate.ts --root evals
-bun evals/run.ts test-fixtures
+bun --no-env-file evals/run.ts test-fixtures
+# Full live run (manual owner action; all operator gates required)
+bun --no-env-file evals/run.ts live --allow-live --run-id primary-v1-<date>
+# Diagnostic subsets (always partial/baseline-ineligible)
 bun evals/run.ts live --allow-live --case template-synthetic-001
 bun evals/run.ts live --allow-live --max-cases 2 --out evals/reports/diagnostic
+# Baseline gate/update (consume score.json assembled from local run artifacts)
 bun evals/baseline.ts compare --report evals/reports/<run-id>/score.json
 bun evals/baseline.ts update --report evals/reports/<run-id>/score.json \
   --reviewed-by "<name>" --notes "<review note>"
@@ -62,7 +66,217 @@ bun evals/baseline.ts update --report evals/reports/<run-id>/score.json \
 `validate` is filesystem-only: no provider, network, secrets, Git
 materialization, or fixture execution. It prints a JSON report on stdout and
 diagnostics on stderr. Exit code is `1` for any structural issue and `0` for a
-structurally valid corpus, even when `suiteReady` is `false`.
+structurally valid corpus, even when `suiteReady` is `false`. On the current
+template-only corpus, a full `live` run exits 3 as
+`ineligible`/`suite_not_ready` (full-run readiness is checked first); a
+diagnostic subset without all operator gates exits 3 as
+`pending`/`operator_gate_missing`. No fixture materialization or provider call
+occurs in either case.
+
+`--report` for `compare`/`update` is the versioned **score report**
+(`score.json`), not the runner's `report.json`; see the owner checklist below
+for assembling it from a local run. The runner writes only
+`evals/reports/<run-id>/report.json` and `report.md` plus per-case artifacts.
+
+## Owner action checklist (all items PENDING)
+
+Nothing below has been executed in the repository: the corpus is template-only,
+no live run exists, and no approved baseline exists. Each step is an owner or
+independently reviewed human action; never fabricate cases, gold labels, SHAs,
+licenses, metrics, or approval metadata.
+
+### (a) Author the `primary-v1` corpus and independent gold review
+
+1. Replace the two `template-*` directories under `evals/cases/` and update
+   `evals/manifest.json` with the final lexicographically sorted `cases` list
+   (remove unlisted directories; IDs must match directory names and
+   `^[a-z0-9][a-z0-9-]{2,63}$`). Target floor: 30 cases — 10 `historical-bug`
+   from at least 5 distinct public repositories with real provenance
+   (`repository`, matching `repositoryUrl`, matching `sourcePrUrl`, real
+   40-hex non-placeholder `sourceFixCommit`, SPDX `license`,
+   `reconstruction: "reverse-fix"`, bounded `attribution`), 10
+   `synthetic-bug`, 10 `clean` controls with `expected: []`. Every case needs
+   `base/` and `head/` UTF-8 text snapshots (bounded: 200 files / 10 MiB per
+   side, 1 MiB per file, path ≤240 chars), a supported language
+   (`typescript`/`tsx`/`javascript`) changed in the diff, and valid expected
+   entries (`file` exists in head, `line` in range, tolerance 0–10, primary
+   category only). Never include secrets, private code, or unlicensed text.
+2. Have **two independent reviewers per case** review the expected defect
+   location/window/category without seeing model output; adjudicate any
+   disagreement, then record `goldReview: { "status": "adjudicated",
+   "reviewCount": 2 }` (owner attestation; the validator cannot verify
+   independence). Keep provenance/license attribution in `case.json`.
+3. Validate offline:
+   ```bash
+   bun run evals:validate
+   ```
+   Expect exit 0, `issues: []`, and `suiteReady: true` (`suite_floor_unmet`
+   and `gold_pending` cleared; ≥2 expected categories where the sources
+   support them). If a genuine source limitation prevents a second category,
+   add the owner-authored `singleCategoryAttestation.rationale` to
+   `manifest.json` **and** record the same limitation under
+   [Single-category limitation](#single-category-limitation); otherwise do not
+   distort labels. Commit the reviewed corpus in a normal PR.
+
+### (b) Full live run, scoring, and approved baseline update
+
+1. Run the full corpus locally with all operator gates (dry-run is forced;
+   sends fixture code to the pinned Not-ZDR model; confirm the workspace
+   training-data toggle is enabled separately):
+   ```bash
+   OPENCODE_API_KEY=... CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING=true \
+     bun --no-env-file evals/run.ts live --allow-live --run-id primary-v1-<date>
+   ```
+   Confirm `evals/reports/primary-v1-<date>/report.json` shows `status:
+   "complete"`, every case `complete`, `baselineEligible: true`, no failures,
+   and `cache: null` (the eval runner never enables the response cache).
+2. Assemble `score.json`/`score.md` from the local run artifacts. Phase 8 ships
+   the scorer as a module (`evals/score.ts` + `evals/report.ts`); no standalone
+   `score` CLI is shipped. Save this local glue as `score-run.ts` in the repo
+   root (do not commit it), then run `bun --no-env-file score-run.ts
+   primary-v1-<date>`:
+   ```ts
+   import { readFile } from "node:fs/promises";
+   import { join } from "node:path";
+   import { ConfigFileSchema } from "./src/config/schema.ts";
+   import { RAW_REVIEW_OUTPUT_SCHEMA_VERSION } from "./src/types/finding.ts";
+   import { writeScoreReport } from "./evals/report.ts";
+   import { buildScoreReport, summarizeResolvedConfig } from "./evals/score.ts";
+
+   const runId = process.argv[2];
+   if (runId === undefined) throw new Error("usage: bun score-run.ts <run-id>");
+   const runDir = join("evals", "reports", runId);
+   const runner = JSON.parse(await readFile(join(runDir, "report.json"), "utf8"));
+   const cases = [];
+   let resolvedConfig = null;
+   for (const caseId of runner.caseIds) {
+     const meta = JSON.parse(await readFile(join("evals", "cases", caseId, "case.json"), "utf8"));
+     const result = runner.cases.find((entry) => entry.caseId === caseId);
+     let artifact = null;
+     try {
+       artifact = JSON.parse(await readFile(join(runDir, "cases", caseId, "run.json"), "utf8"));
+     } catch {
+       artifact = null;
+     }
+     if (resolvedConfig === null && artifact?.config) {
+       resolvedConfig = summarizeResolvedConfig(ConfigFileSchema.parse(artifact.config));
+     }
+     cases.push({
+       caseId,
+       kind: meta.kind,
+       goldReview: meta.goldReview.status,
+       status: result.status,
+       code: result.code,
+       durationMs: result.durationMs,
+       expected: meta.expected,
+       artifact,
+     });
+   }
+   const first = runner.cases.find((entry) => entry.model !== null) ?? {};
+   const score = buildScoreReport({
+     runId: runner.runId,
+     generatedAt: new Date().toISOString(),
+     codebleachCommit: null,
+     suiteId: runner.suiteId,
+     corpusHash: runner.corpusHash,
+     partialCorpus: runner.partialCorpus,
+     identity: {
+       provider: first.provider ?? null,
+       model: first.model ?? null,
+       promptVersion: first.promptVersion ?? null,
+       promptHash: first.promptHash ?? null,
+       configHash: first.configHash ?? null,
+       rawOutputSchemaVersion: RAW_REVIEW_OUTPUT_SCHEMA_VERSION,
+       resolvedConfig,
+     },
+     cases,
+   });
+   const paths = await writeScoreReport(runDir, score);
+   console.log(JSON.stringify({ runId, scoreJson: paths.jsonPath, caseCount: cases.length }));
+   ```
+3. Inspect `score.json`/`score.md`: raw and accepted populations are separate;
+   bug-case accepted precision must be ≥0.80 (exact 4/5) and no clean case may
+   have any raw finding; check duplicate/category/usage/latency metrics and
+   confirm unknown tokens/cost stay `null`. Record the human review decision.
+4. Write the approved baseline locally (never in CI). Ensure `CI` is unset
+   (`unset CI` in bash; `Remove-Item Env:CI` in PowerShell; `0`/`false`/empty
+   are local), then from the repo root:
+   ```bash
+   bun evals/baseline.ts update --report evals/reports/primary-v1-<date>/score.json \
+     --reviewed-by "<owner name>" --notes "<review summary and any accepted limitations>"
+   ```
+   This writes `evals/baselines/primary-v1.json` atomically with
+   `status: "approved"`, identity + `resolvedConfig` summary, metrics, and
+   `approval` metadata. It refuses subsets, incomplete coverage, pending gold,
+   stale corpus, incomplete identity, scorer mismatch, or blank approval
+   (exit 1/3; exit 2 on CI/usage/IO). It records a below-floor snapshot without
+   implying a pass. Review the generated file for no secrets/source/evidence,
+   then commit it in a **human-reviewed PR**; nothing auto-commits or pushes.
+5. Inspect the gate verdict against a candidate score report:
+   ```bash
+   bun evals/baseline.ts compare --report evals/reports/primary-v1-<date>/score.json
+   ```
+   Exit 0 only for `verdict: "pass"`; 1 for failed gates; 3 for
+   `baseline_pending`/ineligible/`materially_changed`; 2 for usage/IO. A newly
+   recorded below-floor baseline still fails the precision gate. Never report
+   `baseline_pending`/`baseline_missing`, a partial run, or a green engineering
+   CI as a pass.
+
+### (c) Dispatch `.github/workflows/eval.yml` (manual owner action)
+
+1. Set repository consent to the exact string `true` and configure a non-empty
+   key (repository Actions variable and secret; these are account-owned; the
+   repository variable does **not** replace the separate OpenCode workspace
+   training-data toggle):
+   ```bash
+   gh variable set CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING --body true
+   gh secret set OPENCODE_API_KEY
+   ```
+2. Dispatch only on `main` with the explicit input:
+   ```bash
+   gh workflow run eval.yml --ref main -f run_live=true
+   ```
+   (Or Actions → **eval** → **Run workflow** on `main` with `run_live` checked.)
+   A non-main dispatch skips the job before checkout. If `run_live`,
+   `CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING`, or `OPENCODE_API_KEY` is missing or
+   not exactly valid, the first step sets `enabled=false`, writes every reason
+   to the job summary, exits 0, and no checkout/install/provider/upload runs.
+
+### (d) Inspect gate and report output
+
+1. Open the workflow run's job summary: a skipped run lists
+   `Live evaluation skipped...` and each exact reason; an enabled run states
+   live evaluation is enabled. A completed full run uploads only
+   `codebleach-eval-${{ github.run_id }}-${{ github.run_attempt }}` containing `report.json` and
+   `report.md` (7-day retention); per-case `run.json`, findings, evidence, and
+   logs are never uploaded. Check `report.json` for `status`, `counts`,
+   `suiteReady`, `readinessCodes`, `baselineEligible`, and `cache: null`.
+   The workflow runs the live runner only; it does not assemble `score.json` or
+   run baseline comparison (those are local owner commands above).
+2. Locally, run `baseline.ts compare` against the candidate `score.json` and
+   inspect the JSON: `verdict`, `gates[]` (coverage, clean controls, precision
+   floor, no-regression), `reasons[].code`, and supporting `deltas`. A pass
+   requires `verdict: "pass"` and exit 0; a missing/pending baseline or
+   ineligible/materially changed input exits 3 and is not a pass. Record the
+   exact command, exit code, report identity, and verdict in the review/PR
+   evidence. Phase 8 empirical acceptance is **PENDING** until the full live
+   corpus, reviewed score, approved baseline, and passing gate are recorded.
+
+## Manual live workflow (`.github/workflows/eval.yml`)
+
+`workflow_dispatch` only; job guard `github.ref == 'refs/heads/main'`;
+`permissions: contents: read`; non-cancelling `codebleach-eval` concurrency;
+360-minute job timeout over the runner's 330-minute budget. The first step
+checks `inputs.run_live`, `vars.CODEBLEACH_ALLOW_MUSE_SPARK_TRAINING` (exact
+`true`), and non-empty `secrets.OPENCODE_API_KEY` before checkout/setup/install/
+live work, with every subsequent step gated on the consent output. Actions are
+pinned to full commit SHAs; checkout is `fetch-depth: 1` and
+`persist-credentials: false`; no `GITHUB_TOKEN` mapping, no publisher, no
+workflow cache. The live step runs the full corpus via
+`bun --no-env-file evals/run.ts live --allow-live --run-id "$RUN_ID"` (no
+subset flags). Upload allowlists only `report.json` and `report.md`; the
+artifact name includes the run attempt. Baseline comparison/update and scoring
+are not executed by the workflow.
 
 ## Runner
 
@@ -156,7 +370,10 @@ path (`review --dry-run --cache`), never file/path heuristics or stale findings:
 `evals/score.ts` is pure: no filesystem, clock, provider, or random source. It
 consumes recorded `run.json` artifacts, expected defects, case status, and
 durations. `evals/report.ts` is the scorer's only file-writing boundary; it
-writes `score.json` (canonical JSON) and `score.md`.
+writes `score.json` (canonical JSON) and `score.md`. The live runner does not
+call the scorer and Phase 8 ships no standalone `score` CLI; assemble
+`score.json` from a local run with the module helper in the owner checklist
+above before `baseline.ts compare`/`update`.
 
 - Raw population = `run.json.findings`; accepted = `run.json.validated`
   entries that pass `isAcceptedFinding`. Status alone is never enough.
