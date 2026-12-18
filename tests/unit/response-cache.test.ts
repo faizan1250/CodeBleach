@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
@@ -632,6 +632,61 @@ describe("response cache corruption and persistence safety", () => {
       expect(input.loadCount()).toBe(1);
       expect(await readdir(fakeRoot)).toEqual([`${key}.json`]);
       expect(await readFile(join(fakeRoot, `${key}.json`), "utf8")).toBe(entryText);
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  test("a blocked cache root path is a fail-open miss on read and write", async () => {
+    const setup = await tempSetup();
+    try {
+      // A regular file where the cache directory should be makes directory
+      // creation and root-chain probes fail; persistence is optional.
+      await writeFile(join(setup.cwd, ".reviewer-cache"), "blocked", "utf8");
+      const cache = new ResponseCache({ cwd: setup.cwd, repoRoot: setup.repo });
+      const input = runInput(hexKey("a"), "value");
+      expect(await cache.runCached(input)).toEqual({ value: { text: "value" }, hit: false });
+      expect(input.loadCount()).toBe(1);
+      expect(cache.counters()).toMatchObject({
+        logicalUnits: 1,
+        hits: 0,
+        misses: 1,
+        providerRequests: 0,
+        providerRequestsSaved: 0,
+        evictions: 0,
+      });
+      expect(cache.counters().entries).toBeUndefined();
+      expect(cache.counters().bytes).toBeUndefined();
+    } finally {
+      await setup.cleanup();
+    }
+  });
+
+  test("permission errors on read and write are fail-open safe misses", async () => {
+    if (process.platform === "win32") return;
+    const setup = await tempSetup();
+    try {
+      const cache = new ResponseCache({ cwd: setup.cwd, repoRoot: setup.repo });
+      const key = hexKey("a");
+      await cache.runCached(runInput(key, "first"));
+      const entryPath = join(cache.root, `${key}.json`);
+      await chmod(entryPath, 0o000);
+      expect(await cache.read(key, Schema)).toEqual({ found: false });
+
+      await chmod(cache.root, 0o500);
+      try {
+        const second = runInput(hexKey("b"), "second");
+        expect(await cache.runCached(second)).toEqual({ value: { text: "second" }, hit: false });
+        expect(second.loadCount()).toBe(1);
+        expect(cache.counters()).toMatchObject({
+          logicalUnits: 2,
+          hits: 0,
+          misses: 2,
+          evictions: 0,
+        });
+      } finally {
+        await chmod(cache.root, 0o700);
+      }
     } finally {
       await setup.cleanup();
     }

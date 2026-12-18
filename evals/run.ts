@@ -158,6 +158,19 @@ export interface EvalCaseResult {
   readonly validationSummary: EvalValidationCounts | null;
 }
 
+/** Aggregate cache counters over cases that reported them; mirrors the score report block. */
+export interface EvalCacheSummary {
+  readonly cases: number;
+  readonly logicalUnits: number | null;
+  readonly hits: number | null;
+  readonly misses: number | null;
+  readonly providerRequests: number | null;
+  readonly providerRequestsSaved: number | null;
+  readonly entries: number | null;
+  readonly bytes: number | null;
+  readonly evictions: number | null;
+}
+
 export interface EvalRunReport {
   readonly reportSchemaVersion: typeof RUN_REPORT_SCHEMA_VERSION;
   readonly runId: string;
@@ -180,6 +193,8 @@ export interface EvalRunReport {
     readonly notRun: number;
   };
   readonly cases: readonly EvalCaseResult[];
+  /** Aggregate response-cache counters; null when no case reported cache counters. */
+  readonly cache: EvalCacheSummary | null;
   readonly issues: readonly EvalIssue[];
 }
 
@@ -777,13 +792,37 @@ function renderMarkdown(report: EvalRunReport): string {
     `- Cases: ${report.counts.complete} complete, ${report.counts.failed} failed, ` +
       `${report.counts.ineligible} ineligible, ${report.counts.pending} pending, ${report.counts.notRun} not run`,
     "",
-    "| Case | Status | Code | Duration (ms) |",
-    "| --- | --- | --- | --- |",
+    "| Case | Status | Code | Duration (ms) | Cache hits | Cache misses | Evictions |",
+    "| --- | --- | --- | --- | --- | --- | --- |",
   ];
   for (const entry of report.cases) {
-    lines.push(`| ${entry.caseId} | ${entry.status} | ${entry.code} | ${entry.durationMs} |`);
+    const cache = entry.cache;
+    lines.push(
+      `| ${entry.caseId} | ${entry.status} | ${entry.code} | ${entry.durationMs} | ` +
+        `${cache === null ? "n/a" : cache.hits} | ${cache === null ? "n/a" : cache.misses} | ` +
+        `${cache === null || cache.evictions === undefined ? "n/a" : cache.evictions} |`,
+    );
   }
   lines.push("");
+  const cache = report.cache;
+  if (cache === null) {
+    lines.push("## Cache", "", "No cache counters reported.", "");
+  } else {
+    lines.push(
+      "## Cache",
+      "",
+      `- Cases reporting cache counters: ${cache.cases}`,
+      `- Logical units: ${cache.logicalUnits ?? "null"}`,
+      `- Hits: ${cache.hits ?? "null"}`,
+      `- Misses: ${cache.misses ?? "null"}`,
+      `- Provider requests: ${cache.providerRequests ?? "null"}`,
+      `- Provider requests saved: ${cache.providerRequestsSaved ?? "null"}`,
+      `- Entries: ${cache.entries ?? "null"}`,
+      `- Bytes: ${cache.bytes ?? "null"}`,
+      `- Evictions: ${cache.evictions ?? "null"}`,
+      "",
+    );
+  }
   return lines.join("\n");
 }
 
@@ -999,6 +1038,33 @@ async function executeOneCase(input: {
   return finalResult;
 }
 
+function sumKnown(values: readonly (number | undefined)[]): number | null {
+  let total = 0;
+  let known = 0;
+  for (const value of values) {
+    if (value === undefined) continue;
+    total += value;
+    known += 1;
+  }
+  return known === 0 ? null : total;
+}
+
+function summarizeCache(cases: readonly EvalCaseResult[]): EvalCacheSummary | null {
+  const reported = cases.flatMap((entry) => (entry.cache === null ? [] : [entry.cache]));
+  if (reported.length === 0) return null;
+  return {
+    cases: reported.length,
+    logicalUnits: sumKnown(reported.map((entry) => entry.logicalUnits)),
+    hits: sumKnown(reported.map((entry) => entry.hits)),
+    misses: sumKnown(reported.map((entry) => entry.misses)),
+    providerRequests: sumKnown(reported.map((entry) => entry.providerRequests)),
+    providerRequestsSaved: sumKnown(reported.map((entry) => entry.providerRequestsSaved)),
+    entries: sumKnown(reported.map((entry) => entry.entries)),
+    bytes: sumKnown(reported.map((entry) => entry.bytes)),
+    evictions: sumKnown(reported.map((entry) => entry.evictions)),
+  };
+}
+
 function countStatuses(cases: readonly EvalCaseResult[]): EvalRunReport["counts"] {
   let complete = 0;
   let failed = 0;
@@ -1046,6 +1112,7 @@ function buildRunReport(input: {
     caseIds: input.caseIds,
     counts,
     cases: input.cases,
+    cache: summarizeCache(input.cases),
     issues: input.validation.issues.slice(0, MAX_REPORT_ISSUES).map((entry) => ({
       code: entry.code,
       path: entry.path,

@@ -100,6 +100,20 @@ validation, dedupe, attribution, freshness, and publication gates still run.
   `providerRequestsSaved`, optional `entries`/`bytes`/`evictions`); old v2
   artifacts remain readable and a hit adds no historical tokens/cost to
   current usage.
+- Incremental reuse is exact-request reuse, never path-only or stale-finding
+  reuse: every run rebuilds the diff, context, review units, and prompts from
+  the current base/head. Unchanged prompts hit and changed file/hunk/context,
+  explicit rule, or request-affecting config (categories, budgets),
+  prompt/model/schema identity miss; non-prompt config such as validation
+  policy (`severity_threshold`) keeps the request identical, so the
+  completion hits and the finding is re-validated under the current policy.
+  A new head SHA may reuse an identical raw completion but the finding is
+  re-normalized to the current head/unit and re-validated from scratch.
+  Removed units never reappear from cache, and publisher gates always use
+  current metadata and current validation results. Local-first only: the review and eval workflows
+  do not enable the cache, no `actions/cache` is used, and no GitHub PR
+  incremental-savings claim is made; a shared/Actions cache requires a
+  separate ADR and measurement.
 - Clear: delete the cache directory, e.g. `rm -rf .reviewer-cache`
   (PowerShell: `Remove-Item -Recurse -Force .reviewer-cache`).
 
