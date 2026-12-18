@@ -655,3 +655,29 @@ Refusals exit `3` for ineligible evidence (`suite_not_ready`,
 approval (`identity_incomplete`, `metrics_incomplete`,
 `scorer_version_mismatch`, `approval_incomplete`, `baseline_invalid_schema`);
 mixed reasons exit `3`. Usage/IO errors and the `CI` refusal exit `2`.
+
+## Addendum 2026-12-18 — implementation status and scoring producer boundary
+
+P8-00..P8-07 are implemented and merged through PRs #89–#96; the as-built
+record, ticket SHAs, module map, exit codes, and verification separation live
+in `implementation-phase8.md` §17. This does not change D1–D11 and does not
+claim empirical quality acceptance: the `primary-v1` corpus, independent gold
+reviews, full live run, approved baseline, and passing quality gate remain
+**PENDING owner action** (D10).
+
+Two implementation boundaries are recorded so later readers do not assume
+capabilities that were not shipped:
+
+1. **Scoring is a module API, not a standalone CLI.** `evals/score.ts` /
+   `evals/report.ts` provide the pure scorer and its `score.json`/`score.md`
+   writer; `evals/run.ts` keeps its D5 modes (`validate`, `test-fixtures`,
+   `live`) and does not invoke the scorer. Baseline `compare`/`update` consume
+   `score.json`, so the owner assembles it from local run artifacts using the
+   module helper documented in `evals/README.md`. The scorer/writer remain
+   covered by deterministic tests.
+2. **The manual workflow runs the live corpus, not the baseline gate.**
+   `.github/workflows/eval.yml` enforces the D9 operator/suite/completeness
+   gates and uploads only aggregate `report.json`/`report.md` (never sensitive
+   per-case artifacts). Scoring, `baseline.ts compare`, and `baseline.ts update`
+   are explicit local owner commands; baseline writes never run in CI or
+   auto-commit.
