@@ -134,11 +134,14 @@ path (`review --dry-run --cache`), never file/path heuristics or stale findings:
   from the current base/head; a hit skips only the provider call.
 - Unchanged exact requests hit with zero provider calls and zero added current
   tokens/cost. Changed file/hunk content, relevant context dependency,
-  explicit rule, config (categories/budgets), prompt version/hash, model,
-  output budget, or schema identity misses. Head/base SHAs, timeout, signal,
-  run/session ID, and PR number are excluded from the semantic key; a new head
-  SHA may reuse an identical raw completion but re-normalizes to the current
-  head/unit and re-runs deterministic validation and publisher gates.
+  explicit rule, request-affecting config (categories, input/output budgets),
+  prompt version/hash, model, or schema identity misses. Non-prompt config such
+  as validation policy (`severity_threshold`) leaves the request identical, so
+  the completion hits and validation re-runs under the current policy.
+  Head/base SHAs, timeout, signal, run/session ID, and PR number are excluded
+  from the semantic key; a new head SHA may reuse an identical raw completion
+  but re-normalizes to the current head/unit and re-runs deterministic
+  validation and publisher gates.
 - Removed units are not requested, so cached entries for them never reappear.
 - `--no-llm` never reads or writes the cache; the ignore-gate at cache open is
   the only fail-closed path, while missing/blocked/corrupt cache storage is a

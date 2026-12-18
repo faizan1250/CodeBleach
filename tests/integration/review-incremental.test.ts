@@ -394,7 +394,8 @@ describe("p8-07 incremental exact-request reuse", () => {
         evictions: 0,
       });
 
-      // Run 4: new head SHA with identical request bytes hits (head/base SHAs excluded).
+      // Run 4: same head as run 3; both units hit (auth entry from head1, billing
+      // from head2) with zero provider calls, re-normalized to the current head.
       const forbidden4 = new ForbiddenProvider();
       const run4 = await runPipelineWithCache({
         fixture,
