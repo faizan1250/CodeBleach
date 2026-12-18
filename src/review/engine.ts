@@ -4,6 +4,7 @@ import type { Logger } from "../core/logger.ts";
 import type { ResolvedConfig } from "../config/schema.ts";
 import { FIXED_MODEL_ID } from "../llm/constants.ts";
 import { requireTrainingOptIn } from "../llm/training-gate.ts";
+import type { ResponseCache } from "../providers/cache.ts";
 import type { LlmProvider } from "../providers/types.ts";
 import type { ReviewUnit } from "../types/context.ts";
 import type { ReviewBuildResult } from "../types/review.ts";
@@ -21,6 +22,8 @@ export interface ReviewEngineOptions {
   secrets?: string[] | undefined;
   /** DiffResult.headSha wiring lands in P4-09; empty until then. */
   headSha?: string | undefined;
+  /** Explicit opt-in response cache; absent means zero cache reads/writes. */
+  cache?: ResponseCache | undefined;
 }
 
 export interface ReviewCallOptions {
@@ -40,6 +43,7 @@ export class ReviewEngineImpl implements ReviewEngine {
   private readonly env: Record<string, string | undefined>;
   private readonly secrets: string[];
   private readonly headSha: string;
+  private readonly cache: ResponseCache | undefined;
 
   constructor(options: ReviewEngineOptions) {
     const opts = options as ReviewEngineOptions | null | undefined;
@@ -68,6 +72,7 @@ export class ReviewEngineImpl implements ReviewEngine {
     this.env = opts.env ?? process.env;
     this.secrets = opts.secrets ?? [];
     this.headSha = opts.headSha ?? "";
+    this.cache = opts.cache;
   }
 
   async review(
@@ -83,6 +88,7 @@ export class ReviewEngineImpl implements ReviewEngine {
         promptVersion: identity.version,
         promptHash: identity.hash,
         model: FIXED_MODEL_ID,
+        ...(this.cache === undefined ? {} : { cache: this.cache.counters() }),
       });
     }
     requireTrainingOptIn(this.env);
@@ -93,6 +99,7 @@ export class ReviewEngineImpl implements ReviewEngine {
       logger: this.logger,
       env: this.env,
       secrets: this.secrets,
+      ...(this.cache === undefined ? {} : { cache: this.cache }),
     };
     try {
       // Drain every worker before leaving: aborted siblings must land so no
@@ -148,6 +155,7 @@ export class ReviewEngineImpl implements ReviewEngine {
         promptVersion: identity.version,
         promptHash: identity.hash,
         model: FIXED_MODEL_ID,
+        ...(this.cache === undefined ? {} : { cache: this.cache.counters() }),
       });
     } finally {
       stage.dispose();

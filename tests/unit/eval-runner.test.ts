@@ -754,6 +754,53 @@ describe("eval runner selection and wiring", () => {
     ).toMatchObject({ ok: false, code: "case_error_present" });
   });
 
+  test("extracts additive cache counters and keeps malformed or absent blocks null", () => {
+    const counters = {
+      logicalUnits: 3,
+      hits: 1,
+      misses: 2,
+      providerRequests: 2,
+      providerRequestsSaved: 1,
+      entries: 2,
+      bytes: 1024,
+      evictions: 0,
+    };
+    const inspected = inspectRunArtifact(validArtifact({ cache: counters }));
+    expect(inspected.ok).toBe(true);
+    if (!inspected.ok) throw new Error("expected ok inspection");
+    expect(inspected.view.cache).toEqual(counters);
+
+    const absent = inspectRunArtifact(validArtifact());
+    expect(absent.ok).toBe(true);
+    if (!absent.ok) throw new Error("expected ok inspection");
+    expect(absent.view.cache).toBeNull();
+
+    const malformed = inspectRunArtifact(validArtifact({ cache: { logicalUnits: -1 } }));
+    expect(malformed.ok).toBe(true);
+    if (!malformed.ok) throw new Error("expected ok inspection");
+    expect(malformed.view.cache).toBeNull();
+  });
+
+  test("propagates cache counters into report and case-result", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const counters = {
+        logicalUnits: 1,
+        hits: 1,
+        misses: 0,
+        providerRequests: 0,
+        providerRequestsSaved: 1,
+        evictions: 0,
+      };
+      const harness = makeHarness({ artifact: () => validArtifact({ cache: counters }) });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cases[0]?.cache).toEqual(counters);
+      const caseResult = JSON.parse(
+        await readFile(join(result.outDir, "cases", "case-a", "case-result.json"), "utf8"),
+      ) as { cache?: unknown };
+      expect(caseResult.cache).toEqual(counters);
+    });
+  });
+
   test("selects only eval tests plus the fake provider for test-fixtures", () => {
     const files = selectEvalTestFiles(
       ["eval-runner.test.ts", "review-engine.test.ts", "fake-provider.test.ts"],

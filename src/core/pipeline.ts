@@ -69,6 +69,7 @@ export async function runPipeline(deps: PipelineDeps, input: PipelineInput): Pro
       reviewUnitsReviewed: reviewResult?.unitsReviewed ?? null,
       reviewUnitsFailed: reviewResult?.unitsFailed ?? null,
       reviewUsage: reviewResult?.usage ?? null,
+      ...(reviewResult?.cache === undefined ? {} : { cache: reviewResult.cache }),
       reviewDiagnostics: reviewResult?.diagnostics ?? null,
       validated,
       validationSummary,

@@ -1,5 +1,7 @@
 import type { z } from "zod";
 import { ReviewerError } from "../core/errors.ts";
+import { FIXED_MODEL_ID } from "../llm/constants.ts";
+import { jsonSchemaFingerprint, responseCacheKey, type JsonCacheContext } from "./cache.ts";
 import type { LlmProvider, LlmRequest, LlmResponse } from "./types.ts";
 
 const FENCED_BLOCK = /^\s*```(?:json)?\s*\n?([\s\S]*?)\n?\s*```\s*$/;
@@ -82,8 +84,63 @@ function accumulateErrorRetries(stats: JsonCallStats, error: unknown): void {
   }
 }
 
-/** Same single-repair policy as completeJson, plus provider-call accounting. */
+/**
+ * Same single-repair policy as completeJson, plus provider-call accounting.
+ * With a cache context, only a schema-valid final result (repair included) is
+ * persisted under the original logical request; a hit skips the provider and
+ * adds no historical usage to this call.
+ */
 export async function completeJsonWithStats<T>(
+  provider: LlmProvider,
+  request: LlmRequest,
+  schema: z.ZodType<T>,
+  stats: JsonCallStats,
+  signal?: AbortSignal | undefined,
+  cache?: JsonCacheContext | undefined,
+): Promise<T> {
+  if (cache === undefined) return completeUncached(provider, request, schema, stats, signal);
+  const key = cacheKeyFor(provider, request, schema, cache);
+  const result = await cache.cache.runCached({
+    key,
+    schema,
+    provider: provider.name,
+    model: request.model ?? FIXED_MODEL_ID,
+    load: async () => {
+      const before = stats.requests;
+      try {
+        return await completeUncached(provider, request, schema, stats, signal);
+      } finally {
+        cache.cache.recordProviderRequests(stats.requests - before);
+      }
+    },
+    usage: () => ({
+      requests: stats.requests,
+      ...(stats.inputTokens === undefined ? {} : { inputTokens: stats.inputTokens }),
+      ...(stats.outputTokens === undefined ? {} : { outputTokens: stats.outputTokens }),
+      ...(stats.reasoningTokens === undefined ? {} : { reasoningTokens: stats.reasoningTokens }),
+      ...(stats.costUsd === undefined ? {} : { costUsd: stats.costUsd }),
+      costKnown: stats.costKnown,
+    }),
+  });
+  return result.value;
+}
+
+function cacheKeyFor(provider: LlmProvider, request: LlmRequest, schema: z.ZodType, cache: JsonCacheContext): string {
+  return responseCacheKey({
+    provider: provider.name,
+    model: request.model ?? FIXED_MODEL_ID,
+    system: request.system,
+    user: request.user,
+    maxTokens: request.maxTokens ?? null,
+    temperature: request.temperature ?? null,
+    promptVersion: cache.promptVersion,
+    promptHash: cache.promptHash,
+    rawOutputSchemaVersion: cache.rawOutputSchemaVersion,
+    jsonSchemaSha256: jsonSchemaFingerprint(schema),
+  });
+}
+
+async function completeUncached<T>(
   provider: LlmProvider,
   request: LlmRequest,
   schema: z.ZodType<T>,

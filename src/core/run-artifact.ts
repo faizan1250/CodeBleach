@@ -12,7 +12,7 @@ import type {
   ValidatedFinding,
   ValidationSummary,
 } from "../types/index.ts";
-import type { ReviewDiagnostic, ReviewStatus, ReviewUsage } from "../types/review.ts";
+import type { ReviewDiagnostic, ReviewCacheCounters, ReviewStatus, ReviewUsage } from "../types/review.ts";
 import type { ConfigSource, StageResult } from "./contracts.ts";
 
 export const RUN_ARTIFACT_SCHEMA_VERSION = 2;
@@ -61,6 +61,8 @@ export interface RunArtifact {
   reviewUnitsReviewed: number | null;
   reviewUnitsFailed: number | null;
   reviewUsage: ReviewUsage | null;
+  /** Additive optional block (ADR 0047 D8); absent when the cache is disabled. Schema stays v2. */
+  cache?: ReviewCacheCounters | undefined;
   reviewDiagnostics: ReviewDiagnostic[] | null;
   validated: ValidatedFinding[];
   /** Null until the validation stage runs (skipped review, or stage failure). */
