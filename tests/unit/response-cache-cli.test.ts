@@ -238,13 +238,13 @@ describe("p8-06 --cache CLI opt-in", () => {
 });
 
 describe("p8-06 cache workflow and documentation guards", () => {
-  test("review and eval workflows never enable the response or Actions cache", async () => {
-    for (const name of ["review.yml", "eval.yml"]) {
+  test("review, eval, and CI workflows never enable the response or Actions cache", async () => {
+    for (const name of ["review.yml", "eval.yml", "ci.yml"]) {
       const text = await readFile(new URL(`../../.github/workflows/${name}`, import.meta.url), "utf8");
-      expect(text).not.toContain("--cache");
-      expect(text).not.toContain(".reviewer-cache");
-      expect(text).not.toContain("REVIEWER_CACHE");
-      expect(text).not.toMatch(/actions\/cache/);
+      expect(text, name).not.toContain("--cache");
+      expect(text, name).not.toContain(".reviewer-cache");
+      expect(text, name).not.toContain("REVIEWER_CACHE");
+      expect(text, name).not.toMatch(/actions\/cache/);
     }
   });
 
@@ -278,5 +278,17 @@ describe("p8-06 cache workflow and documentation guards", () => {
     }
     expect(validation).toContain("optional top-level `cache` counters block");
     expect(validation).toContain("review --cache --dry-run");
+    expect(readme).toContain("Incremental reuse is exact-request reuse");
+    expect(readme).toContain("separate ADR");
+    const evalsReadme = await readFile(new URL("../../evals/README.md", import.meta.url), "utf8");
+    for (const needle of [
+      "Cache counters and incremental reuse",
+      "never passes `--cache`",
+      "aggregate `cache` block",
+      "no cross-run eval cache-savings claim",
+      "separate ADR",
+    ]) {
+      expect(evalsReadme, needle).toContain(needle);
+    }
   });
 });

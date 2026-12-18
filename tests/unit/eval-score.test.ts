@@ -907,6 +907,67 @@ describe("latency and cache", () => {
     });
     expect(buildScoreReport(reportInput([])).cache).toBeNull();
   });
+
+  test("sums per-case cache counters and renders them in Markdown deterministically", () => {
+    const artifacts = {
+      "case-a": {
+        logicalUnits: 2,
+        hits: 1,
+        misses: 1,
+        providerRequests: 1,
+        providerRequestsSaved: 1,
+        entries: 2,
+        bytes: 100,
+        evictions: 0,
+      },
+      "case-b": {
+        logicalUnits: 1,
+        hits: 1,
+        misses: 0,
+        providerRequests: 0,
+        providerRequestsSaved: 1,
+        entries: 1,
+        bytes: 40,
+        evictions: 2,
+      },
+    };
+    const build = () =>
+      buildScoreReport(
+        reportInput([
+          bugCase({ caseId: "case-a", artifact: artifact({ cache: artifacts["case-a"] }) }),
+          bugCase({ caseId: "case-b", artifact: artifact({ cache: artifacts["case-b"] }) }),
+          bugCase({ caseId: "case-c", artifact: artifact() }),
+        ]),
+      );
+    const report = build();
+    expect(report.cache).toEqual({
+      cases: 2,
+      logicalUnits: 3,
+      hits: 2,
+      misses: 1,
+      providerRequests: 1,
+      providerRequestsSaved: 2,
+      entries: 3,
+      bytes: 140,
+      evictions: 2,
+    });
+    const markdown = renderScoreReportMarkdown(report);
+    for (const line of [
+      "## Cache",
+      "- Cases reporting cache counters: 2",
+      "- Logical units: 3",
+      "- Hits: 2",
+      "- Misses: 1",
+      "- Provider requests: 1",
+      "- Provider requests saved: 2",
+      "- Entries: 3",
+      "- Bytes: 140",
+      "- Evictions: 2",
+    ]) {
+      expect(markdown).toContain(line);
+    }
+    expect(renderScoreReportJson(build())).toBe(renderScoreReportJson(report));
+  });
 });
 
 function goldenReport(): ReturnType<typeof buildScoreReport> {

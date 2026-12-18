@@ -464,6 +464,56 @@ describe("completeJsonWithStats response cache seam", () => {
     }
   });
 
+  test("TTL expiry re-runs the provider and counts a miss", async () => {
+    const env = await setup();
+    try {
+      let now = 1_700_000_000_000;
+      const cache = new ResponseCache({
+        cwd: env.cwd,
+        repoRoot: env.repo,
+        now: () => now,
+        limits: { ttlMs: 1000 },
+      });
+      const request = baseRequest();
+      const first = new NamedProvider("fake", [
+        { respond: { tag: "first" }, usage: { inputTokens: 5, outputTokens: 1 }, costUsd: 0.01 },
+      ]);
+      const firstStats = newJsonCallStats();
+      expect(await completeJsonWithStats(first, request, PayloadSchema, firstStats, undefined, context(cache))).toEqual(
+        { tag: "first" },
+      );
+      expect(firstStats).toMatchObject({ requests: 1, inputTokens: 5, outputTokens: 1, costUsd: 0.01 });
+
+      now += 1000;
+      const second = new NamedProvider("fake", [
+        { respond: { tag: "second" }, usage: { inputTokens: 6, outputTokens: 2 }, costUsd: 0.02 },
+      ]);
+      const secondStats = newJsonCallStats();
+      expect(
+        await completeJsonWithStats(second, request, PayloadSchema, secondStats, undefined, context(cache)),
+      ).toEqual({ tag: "second" });
+      expect(second.calls).toHaveLength(1);
+      expect(secondStats).toMatchObject({
+        requests: 1,
+        inputTokens: 6,
+        outputTokens: 2,
+        costUsd: 0.02,
+        costKnown: true,
+      });
+      expect(cache.counters()).toMatchObject({
+        logicalUnits: 2,
+        hits: 0,
+        misses: 2,
+        providerRequests: 2,
+        providerRequestsSaved: 0,
+        entries: 1,
+        evictions: 0,
+      });
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   test("corrupt entries are safe misses and are replaced after a fresh provider result", async () => {
     const env = await setup();
     try {

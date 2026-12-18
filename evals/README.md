@@ -108,12 +108,45 @@ prompt, provider, review engine, or validator.
   capped at 4 MiB per stream. `run.json` is sensitive local data;
   `case-result.json` and the aggregate report contain no findings, source,
   prompts, or secrets. Both also carry the additive `cache` counters from
-  `run.json` (null when the response cache was disabled).
+  `run.json` (null when the response cache was disabled). The runner report
+  also carries an aggregate `cache` block (null when no case reported
+  counters) matching the summed per-case counters, and `report.md` shows
+  per-case hits/misses/evictions plus the aggregate section.
 - Temporary fixture repositories are removed in `finally` on success and
   failure paths. Ctrl-C aborts the in-flight child and records remaining cases
   as not run.
 - Exit codes: `0` selected cases complete, `1` incomplete/failed or structurally
   invalid, `2` usage, `3` ineligible/pending (operator gate or suite not ready).
+
+## Cache counters and incremental reuse
+
+The runner never passes `--cache`: the eval workflow and ordinary local `live`
+runs stay default-off with no Actions cache. Cache counters surface only when
+the consumed `run.json` artifacts carry the additive `cache` block, and the
+runner preserves them per case (`case-result.json`, `report.json`, `report.md`)
+plus the aggregate report block. Fixture repositories are ephemeral temp
+directories, so this runner makes no cross-run eval cache-savings claim.
+
+Incremental review itself is exact-request reuse at the production review
+path (`review --dry-run --cache`), never file/path heuristics or stale findings:
+
+- Every run rebuilds the diff, context, review units, and serialized prompts
+  from the current base/head; a hit skips only the provider call.
+- Unchanged exact requests hit with zero provider calls and zero added current
+  tokens/cost. Changed file/hunk content, relevant context dependency,
+  explicit rule, config (categories/budgets), prompt version/hash, model,
+  output budget, or schema identity misses. Head/base SHAs, timeout, signal,
+  run/session ID, and PR number are excluded from the semantic key; a new head
+  SHA may reuse an identical raw completion but re-normalizes to the current
+  head/unit and re-runs deterministic validation and publisher gates.
+- Removed units are not requested, so cached entries for them never reappear.
+- `--no-llm` never reads or writes the cache; the ignore-gate at cache open is
+  the only fail-closed path, while missing/blocked/corrupt cache storage is a
+  safe miss that never fails the review.
+- Local-first limitation: entries live under the local `.reviewer-cache/`
+  root, never in GitHub Actions cache. A shared/Actions cache requires a
+  separate ADR and measured opt-in; no GitHub PR workflow incremental-savings
+  claim is made.
 
 ## Scorer
 

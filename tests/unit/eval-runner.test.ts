@@ -801,6 +801,164 @@ describe("eval runner selection and wiring", () => {
     });
   });
 
+  test("aggregates per-case cache counters into report.json and report.md", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const counters: Record<string, Record<string, number>> = {
+        "case-a": {
+          logicalUnits: 2,
+          hits: 1,
+          misses: 1,
+          providerRequests: 1,
+          providerRequestsSaved: 1,
+          entries: 2,
+          bytes: 40,
+          evictions: 0,
+        },
+        "case-b": {
+          logicalUnits: 3,
+          hits: 2,
+          misses: 1,
+          providerRequests: 1,
+          providerRequestsSaved: 2,
+          entries: 3,
+          bytes: 60,
+          evictions: 1,
+        },
+      };
+      const validation = corpus([summary("case-a"), summary("case-b"), summary("case-c")]);
+      const harness = makeHarness({
+        validation,
+        artifact: (request) => {
+          const cache = counters[request.caseId];
+          return validArtifact(cache === undefined ? {} : { cache });
+        },
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cache).toEqual({
+        cases: 2,
+        logicalUnits: 5,
+        hits: 3,
+        misses: 2,
+        providerRequests: 2,
+        providerRequestsSaved: 3,
+        entries: 5,
+        bytes: 100,
+        evictions: 1,
+      });
+      const reportJson = JSON.parse(await readFile(join(result.outDir, "report.json"), "utf8")) as {
+        cache: unknown;
+      };
+      expect(reportJson.cache).toEqual(result.report.cache);
+      const markdown = await readFile(join(result.outDir, "report.md"), "utf8");
+      for (const line of [
+        "## Cache",
+        "- Cases reporting cache counters: 2",
+        "- Logical units: 5",
+        "- Hits: 3",
+        "- Misses: 2",
+        "- Provider requests: 2",
+        "- Provider requests saved: 3",
+        "- Entries: 5",
+        "- Bytes: 100",
+        "- Evictions: 1",
+      ]) {
+        expect(markdown).toContain(line);
+      }
+      expect(markdown).toMatch(/^\| case-a \| complete \| complete \| \d+ \| 1 \| 1 \| 0 \|$/m);
+      expect(markdown).toMatch(/^\| case-b \| complete \| complete \| \d+ \| 2 \| 1 \| 1 \|$/m);
+      expect(markdown).toMatch(/^\| case-c \| complete \| complete \| \d+ \| n\/a \| n\/a \| n\/a \|$/m);
+      const caseResultA = JSON.parse(
+        await readFile(join(result.outDir, "cases", "case-a", "case-result.json"), "utf8"),
+      ) as { cache?: unknown };
+      expect(caseResultA.cache).toEqual(counters["case-a"]);
+    });
+  });
+
+  test("keeps unreported aggregate cache fields null and disabled reports empty", async () => {
+    await withReportsRoot(async (reportsRoot) => {
+      const validation = corpus([summary("case-a"), summary("case-b")]);
+      const harness = makeHarness({
+        validation,
+        artifact: (request) =>
+          validArtifact({
+            cache: {
+              logicalUnits: 1,
+              hits: 1,
+              misses: 0,
+              providerRequests: 0,
+              providerRequestsSaved: 1,
+              ...(request.caseId === "case-b" ? { evictions: 2 } : {}),
+            },
+          }),
+      });
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cache).toEqual({
+        cases: 2,
+        logicalUnits: 2,
+        hits: 2,
+        misses: 0,
+        providerRequests: 0,
+        providerRequestsSaved: 2,
+        entries: null,
+        bytes: null,
+        evictions: 2,
+      });
+    });
+    await withReportsRoot(async (reportsRoot) => {
+      const harness = makeHarness({});
+      const result = await runEval(runOptions(reportsRoot, harness.deps));
+      expect(result.report.cache).toBeNull();
+      const reportJson = JSON.parse(await readFile(join(result.outDir, "report.json"), "utf8")) as {
+        cache: unknown;
+      };
+      expect(reportJson.cache).toBeNull();
+      expect(await readFile(join(result.outDir, "report.md"), "utf8")).toContain("No cache counters reported.");
+    });
+  });
+
+  test("writes byte-identical report.json and report.md for identical inputs", async () => {
+    const counters: Record<string, Record<string, number>> = {
+      "case-a": {
+        logicalUnits: 2,
+        hits: 1,
+        misses: 1,
+        providerRequests: 1,
+        providerRequestsSaved: 1,
+        entries: 2,
+        bytes: 40,
+        evictions: 0,
+      },
+      "case-b": {
+        logicalUnits: 1,
+        hits: 1,
+        misses: 0,
+        providerRequests: 0,
+        providerRequestsSaved: 1,
+        entries: 1,
+        bytes: 20,
+        evictions: 0,
+      },
+    };
+    const runOnce = async (): Promise<{ readonly json: string; readonly md: string }> =>
+      withReportsRoot(async (reportsRoot) => {
+        const harness = makeHarness({
+          validation: corpus([summary("case-a"), summary("case-b")]),
+          artifact: (request) => {
+            const cache = counters[request.caseId];
+            return validArtifact(cache === undefined ? {} : { cache });
+          },
+        });
+        const deps = { ...harness.deps, now: () => 1_700_000_000_000 };
+        const result = await runEval(runOptions(reportsRoot, deps, { runId: "run-deterministic" }));
+        return {
+          json: await readFile(join(result.outDir, "report.json"), "utf8"),
+          md: await readFile(join(result.outDir, "report.md"), "utf8"),
+        };
+      });
+    const first = await runOnce();
+    expect(await runOnce()).toEqual(first);
+  });
+
   test("selects only eval tests plus the fake provider for test-fixtures", () => {
     const files = selectEvalTestFiles(
       ["eval-runner.test.ts", "review-engine.test.ts", "fake-provider.test.ts"],
