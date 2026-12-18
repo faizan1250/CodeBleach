@@ -69,6 +69,40 @@ never implies publication: advisories are withheld from the publisher by
 default (count-only diagnostic); publication needs a separate explicit
 pipeline opt-in that the workflow never sets.
 
+## Response cache (opt-in, local-only, default off)
+
+`review --dry-run --cache` reuses schema-valid primary `RawReviewOutput`
+completions keyed by a versioned SHA-256 over the exact logical request
+(provider, model, exact system/user prompt bytes, max tokens, temperature,
+prompt version/hash, raw-output schema version, serialized JSON schema).
+Timeout, signal, run/session ID, base/head SHAs, and PR number are not part of
+the key; storage is still namespaced so another PR or repository cannot read
+the entry. A hit skips only the provider call: prompt/context/diff rebuild,
+normalization against the current head SHA and unit ID, deterministic
+validation, dedupe, attribution, freshness, and publication gates still run.
+
+- Off by default. `--cache` requires `--dry-run` and is rejected as
+  `CONFIG_INVALID` with `--demo`, `--no-llm`, or a publishing run. The review
+  and eval GitHub workflows never enable it, and no `actions/cache` is used.
+- Storage: `<cwd>/.reviewer-cache/primary-v1/<repo-scope>/<local|pr-N>/`.
+  Entries are sensitive code-derived data at rest (they can embed evidence
+  quotes): files are `0600` and new directories `0700` where supported (no-op
+  on Windows). Cache contents are never logged, committed, uploaded, or shared.
+- Bounds: 30-day TTL, 512 entries, 25 MiB total, 2 MiB per entry. Writes are
+  atomic temp-file + rename; over-cap writes evict expired/corrupt entries
+  first, then oldest `createdAt` with filename as the tie-break. Corrupt,
+  expired, oversized, or unknown-version entries are safe misses.
+- Opening the cache verifies its root is Git-ignored when inside a work tree
+  (`git check-ignore -q`), failing closed with `CONFIG_INVALID`
+  (`CACHE_ROOT_NOT_IGNORED`) otherwise.
+- `run.json` v2 carries an additive optional `cache` counters block
+  (`logicalUnits`, `hits`, `misses`, `providerRequests`,
+  `providerRequestsSaved`, optional `entries`/`bytes`/`evictions`); old v2
+  artifacts remain readable and a hit adds no historical tokens/cost to
+  current usage.
+- Clear: delete the cache directory, e.g. `rm -rf .reviewer-cache`
+  (PowerShell: `Remove-Item -Recurse -Force .reviewer-cache`).
+
 ## Demo (offline, no network or secrets)
 
 ```bash

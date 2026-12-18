@@ -9,9 +9,10 @@ import { ReviewerError } from "../core/errors.ts";
 import type { Logger } from "../core/logger.ts";
 import { collectLlmSecrets } from "../llm/training-gate.ts";
 import { completeJsonWithStats, newJsonCallStats } from "../providers/json.ts";
+import type { ResponseCache } from "../providers/cache.ts";
 import type { LlmProvider } from "../providers/types.ts";
 import type { Finding } from "../types/finding.ts";
-import { RawReviewOutputSchema } from "../types/finding.ts";
+import { RAW_REVIEW_OUTPUT_SCHEMA_VERSION, RawReviewOutputSchema } from "../types/finding.ts";
 import type { ReviewUnit } from "../types/context.ts";
 import type { ReviewDiagnostic, ReviewUsage } from "../types/review.ts";
 import { redact } from "../utils/redact.ts";
@@ -26,6 +27,8 @@ export interface UnitRunnerDeps {
   env: Record<string, string | undefined>;
   /** Extra secret bytes redacted from diagnostics; the API key comes from env. */
   secrets: string[];
+  /** Explicit opt-in response cache; absent means zero cache reads/writes. */
+  cache?: ResponseCache | undefined;
 }
 
 export interface UnitRunContext {
@@ -180,6 +183,14 @@ async function completeUnit(
       RawReviewOutputSchema,
       stats,
       signal,
+      deps.cache === undefined
+        ? undefined
+        : {
+            cache: deps.cache,
+            promptVersion: built.promptVersion,
+            promptHash: built.promptHash,
+            rawOutputSchemaVersion: RAW_REVIEW_OUTPUT_SCHEMA_VERSION,
+          },
     );
     const findings: Finding[] = [];
     const diagnostics: ReviewDiagnostic[] = [];

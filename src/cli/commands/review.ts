@@ -23,6 +23,7 @@ import { ConventionAdvisoryReviewEngineImpl } from "../../review/convention-engi
 import { ReviewEngineImpl } from "../../review/engine.ts";
 import { skippedReviewResult } from "../../review/result.ts";
 import { stubPublisher, stubValidationEngine } from "../../core/stubs.ts";
+import { openResponseCache, type ResponseCache } from "../../providers/cache.ts";
 import { createPhase6ValidationEngine, createValidationEngine } from "../../validate/engine.ts";
 import { readVersion } from "./version.ts";
 import { exitCodeForError } from "../exit-codes.ts";
@@ -45,6 +46,8 @@ export interface ReviewOptions {
   noLlm: boolean;
   /** Phase 6 opt-in (default false); demo and --no-llm ignore it. P6-00: live use fails closed. */
   conventionAdvisory?: boolean | undefined;
+  /** P8-06 opt-in (default off); requires a live dry-run. */
+  cache?: boolean | undefined;
   logLevel: string;
   runId: string;
   /** Exact key bytes for logger/artifact redaction; never logged itself. */
@@ -62,6 +65,8 @@ export interface RealReviewEngineInput {
   maxRetries?: number | undefined;
   timeoutMs?: number | undefined;
   fetchFn?: typeof fetch | undefined;
+  /** Explicit opt-in response cache; attached to the engine, never to advisories. */
+  cache?: ResponseCache | undefined;
   /** Run-scoped shared ceiling; when present the provider is wrapped so its
    * complete() calls contend with the advisory pass for the same permits. */
   limiter?: RunConcurrencyLimiter | undefined;
@@ -84,6 +89,7 @@ export function createRealReviewEngine(input: RealReviewEngineInput): ReviewEngi
     logger: input.logger,
     env: input.env,
     secrets: input.secrets,
+    ...(input.cache === undefined ? {} : { cache: input.cache }),
   });
 }
 
@@ -177,10 +183,29 @@ function usageError(message: string): ReviewerError {
   return new ReviewerError({ code: "CONFIG_INVALID", message });
 }
 
+/**
+ * Explicit cache opt-in only (ADR 0047 D8): default off, dry-run only, never
+ * with demo/--no-llm. Returns the rejection message, or undefined when allowed.
+ */
+export function responseCacheRejection(options: {
+  cache?: boolean | undefined;
+  demo: boolean;
+  noLlm: boolean;
+  dryRun: boolean;
+}): string | undefined {
+  if (options.cache !== true) return undefined;
+  if (options.demo) return "--cache is not available with --demo";
+  if (options.noLlm) return "--cache requires a live review: --no-llm never reads or writes the response cache";
+  if (!options.dryRun) return "--cache currently requires --dry-run: the local response cache is a dry-run preview";
+  return undefined;
+}
+
 export async function runReview(options: ReviewOptions, logger: Logger): Promise<number> {
   if (!LOG_LEVELS.includes(options.logLevel)) {
     throw usageError(`unknown log level: ${options.logLevel}`);
   }
+  const cacheRejection = responseCacheRejection(options);
+  if (cacheRejection !== undefined) throw usageError(cacheRejection);
   const base = options.base ?? process.env["REVIEWER_BASE_SHA"] ?? (options.demo ? DEMO_BASE_SHA : undefined);
   const head = options.head ?? process.env["REVIEWER_HEAD_SHA"] ?? (options.demo ? DEMO_HEAD_SHA : undefined);
   if (base === undefined || head === undefined) {
@@ -257,6 +282,16 @@ export async function runReview(options: ReviewOptions, logger: Logger): Promise
     publisher = createGitHubPublisher({ api: createGitHubClient({ token }) });
     pr = prMeta;
   }
+  // P8-06: explicit opt-in only. Open (and prove Git-ignored) before any
+  // provider construction so a non-compliant cache root fails closed first.
+  let responseCache: ResponseCache | undefined;
+  if (options.cache === true) {
+    responseCache = await openResponseCache({
+      cwd: process.cwd(),
+      repoRoot: options.repo,
+      ...(prMeta === null ? {} : { prNumber: prMeta.number }),
+    });
+  }
   // Phase 6 (P6-05, ADR 0043): the flag composes the optional advisory
   // bundle. Demo and --no-llm bypass it above; the pipeline preflight
   // rejects a flagged run whose bundle is missing, so a live flagged run
@@ -298,6 +333,7 @@ export async function runReview(options: ReviewOptions, logger: Logger): Promise
     maxRetries: loaded.value.config.llm.max_retries,
     timeoutMs: loaded.value.config.llm.request_timeout_ms,
     limiter,
+    ...(responseCache === undefined ? {} : { cache: responseCache }),
   });
   const loadAgain: LoadConfigFn = async () => loaded;
   return runEngines(

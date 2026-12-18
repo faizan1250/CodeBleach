@@ -162,7 +162,12 @@ confidence, path, line, fingerprint, finding id. `max_findings` applies to
 accepted candidates only; surplus stays visible as
 `max_findings_exceeded`. `run.json` (schema v2) carries `validated` plus the
 `validationSummary` counts (`total/accepted/rejected/inconclusive/
-duplicates/policyFiltered/checksSkipped`), null until validation runs.
+duplicates/policyFiltered/checksSkipped`), null until validation runs. The
+opt-in response cache (`review --cache --dry-run`, ADR 0047 D8) adds an
+optional top-level `cache` counters block (`logicalUnits`, `hits`, `misses`,
+`providerRequests`, `providerRequestsSaved`, optional `entries`/`bytes`/
+`evictions`); `reviewUsage` stays current-run actual usage and older v2
+artifacts without the block remain readable.
 
 ## Cancellation
 

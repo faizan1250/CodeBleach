@@ -80,6 +80,9 @@ export const RawReviewOutputSchema = z.strictObject({
   findings: z.array(RawFindingSchema),
 });
 
+/** Bumped when RawReviewOutputSchema changes semantically (ADR 0047 D8). */
+export const RAW_REVIEW_OUTPUT_SCHEMA_VERSION = 1 as const;
+
 export type Evidence = z.infer<typeof EvidenceSchema>;
 export type RawFinding = z.infer<typeof RawFindingSchema>;
 export type RawReviewOutput = z.infer<typeof RawReviewOutputSchema>;

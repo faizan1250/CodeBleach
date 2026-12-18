@@ -1,6 +1,12 @@
 import { FIXED_MODEL_ID } from "../llm/constants.ts";
 import type { Finding } from "../types/finding.ts";
-import type { ReviewBuildResult, ReviewDiagnostic, ReviewStatus, ReviewUsage } from "../types/review.ts";
+import type {
+  ReviewBuildResult,
+  ReviewCacheCounters,
+  ReviewDiagnostic,
+  ReviewStatus,
+  ReviewUsage,
+} from "../types/review.ts";
 import { getCodeReviewPromptIdentity } from "./prompt.ts";
 
 // Mirrors the Context Engine's 100-diagnostic bound; counts stay exact.
@@ -72,6 +78,7 @@ export function assembleReviewResult(input: {
   promptVersion: string;
   promptHash: string;
   model: string;
+  cache?: ReviewCacheCounters | undefined;
 }): ReviewBuildResult {
   const findings: ReviewBuildResult["findings"] = [];
   const diagnostics: ReviewDiagnostic[] = [];
@@ -97,6 +104,7 @@ export function assembleReviewResult(input: {
     promptVersion: input.promptVersion,
     promptHash: input.promptHash,
     model: input.model,
+    ...(input.cache === undefined ? {} : { cache: input.cache }),
   };
 }
 

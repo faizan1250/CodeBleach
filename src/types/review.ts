@@ -36,6 +36,23 @@ export interface ReviewDiagnostic {
   retryable: boolean;
 }
 
+/**
+ * Response-cache counters, separate from provider usage (ADR 0047 D8). A hit
+ * never adds historical tokens/cost to the current run.
+ */
+export interface ReviewCacheCounters {
+  logicalUnits: number;
+  hits: number;
+  misses: number;
+  /** Actual provider.complete() calls made by cache misses (repairs included). */
+  providerRequests: number;
+  /** Logical provider calls avoided by hits; one per hit. */
+  providerRequestsSaved: number;
+  entries?: number | undefined;
+  bytes?: number | undefined;
+  evictions?: number | undefined;
+}
+
 export interface ReviewBuildResult {
   status: ReviewStatus;
   findings: Finding[];
@@ -48,4 +65,6 @@ export interface ReviewBuildResult {
   promptVersion: string;
   promptHash: string;
   model: string;
+  /** Present only when the response cache was explicitly enabled. */
+  cache?: ReviewCacheCounters | undefined;
 }
